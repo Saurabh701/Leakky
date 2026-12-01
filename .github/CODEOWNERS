@@ -1,0 +1,10 @@
+# Everything needs the maintainer's review; these paths are security-critical.
+*                         @Saurabh701
+/rules/                   @Saurabh701
+/install.sh               @Saurabh701
+/start.sh                 @Saurabh701
+/launchd/                 @Saurabh701
+/crates/lk-sensors/src/secure.rs   @Saurabh701
+/crates/leakky/src/dashboard.rs @Saurabh701
+/crates/leakky/src/ui.rs        @Saurabh701
+/.github/                 @Saurabh701

@@ -1,0 +1,20 @@
+/target/
+
+# Leakky data: never commit (it maps where your secrets live)
+*.db
+*.db-wal
+*.db-shm
+ui.token
+
+# Local rule overrides are machine-specific
+/rules/local.yaml
+
+# Recorded eslogger output may contain real paths and argv; scrub it before adding to fixtures/
+/recordings/
+
+.DS_Store
+.idea/
+.vscode/
+
+# Local live runs (DB, logs)
+/live/

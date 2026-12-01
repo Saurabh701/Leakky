@@ -1,0 +1,272 @@
+//! Leakky CLI. See docs/ARCHITECTURE.md.
+
+#![forbid(unsafe_code)]
+
+mod config;
+mod dashboard;
+mod doctor;
+mod health;
+mod pipeline;
+mod replay;
+mod run;
+mod runstate;
+mod ui;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+use lk_schema::Severity;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "leakky",
+    version,
+    about = "Local-only monitor for what dev tools do on your Mac"
+)]
+struct Cli {
+    /// Rules directory (default: ./rules, then the installed dir, then built-in rules)
+    #[arg(long, global = true, value_name = "DIR")]
+    rules: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the monitor (needs root + Full Disk Access)
+    Run {
+        #[arg(long, default_value = lk_store::DEFAULT_DB_PATH)]
+        db: PathBuf,
+        /// Also subscribe to ES `write` events (very noisy)
+        #[arg(long)]
+        include_write: bool,
+        /// Also subscribe to ES `get_task_read` (feeds LK-PROC-003; costly:
+        /// sysmond emits ~100/s while anything polls process info)
+        #[arg(long)]
+        include_task_read: bool,
+        /// Save the first 30 s of raw eslogger output to eslogger-sample.ndjson
+        /// in the data directory (root-only: it holds unredacted paths and commands)
+        #[arg(long)]
+        sample_raw: bool,
+        /// Development only: run even if the binary, rules or data directory
+        /// can be changed by a non-root user (which would let it gain root)
+        #[arg(long)]
+        allow_unsafe_paths: bool,
+        /// Watch every user on this Mac, not just whoever is logged in at the
+        /// screen (only with their knowledge: it records their activity too)
+        #[arg(long)]
+        all_users: bool,
+        /// Dashboard port on 127.0.0.1
+        #[arg(long, default_value_t = ui::DEFAULT_PORT)]
+        ui_port: u16,
+        /// Don't start the dashboard
+        #[arg(long)]
+        no_ui: bool,
+        /// Don't open the dashboard in the browser on start
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Open the local dashboard (needs sudo: one-time sign-in link from the running daemon)
+    Ui {
+        #[arg(long, default_value = lk_store::DEFAULT_DB_PATH)]
+        db: PathBuf,
+        /// Port for --serve (the daemon's own dashboard reports its port)
+        #[arg(long, default_value_t = ui::DEFAULT_PORT)]
+        port: u16,
+        /// Serve this DB read-only without the daemon (e.g. `replay --db` output)
+        #[arg(long)]
+        serve: bool,
+        /// Print the link instead of opening the browser
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Internal: the dashboard process `leakky run` starts as `_leakky`
+    #[command(hide = true)]
+    Dashboard {
+        #[arg(long)]
+        uid: Option<u32>,
+        #[arg(long)]
+        gid: Option<u32>,
+    },
+    /// Check whether this machine can run Leakky
+    Doctor,
+    /// Run the engine offline over a recorded NDJSON file
+    Replay {
+        file: PathBuf,
+        /// Persist into this SQLite file instead of an in-memory DB
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Emit findings as NDJSON on stdout (summary goes to stderr)
+        #[arg(long)]
+        json: bool,
+        /// Hide findings below this severity
+        #[arg(long, value_enum, default_value_t = MinSeverity::Low)]
+        min_severity: MinSeverity,
+    },
+    /// Rule maintenance
+    Rules {
+        #[command(subcommand)]
+        cmd: RulesCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum RulesCmd {
+    /// Validate rule files and run every rule's inline tests
+    Check,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MinSeverity {
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl From<MinSeverity> for Severity {
+    fn from(m: MinSeverity) -> Self {
+        match m {
+            MinSeverity::Info => Severity::Info,
+            MinSeverity::Low => Severity::Low,
+            MinSeverity::Medium => Severity::Medium,
+            MinSeverity::High => Severity::High,
+            MinSeverity::Critical => Severity::Critical,
+        }
+    }
+}
+
+fn rules_check(cli_rules: Option<&std::path::Path>) -> Result<bool> {
+    let cfg = config::load(cli_rules)?;
+    let resolver = cfg.resolver()?;
+    let results = cfg.rules.run_tests(&resolver);
+    println!("rules: {} ({} rules)", cfg.origin, cfg.rules.len());
+    let untested: Vec<&str> = cfg
+        .rules
+        .rules()
+        .iter()
+        .filter(|r| r.def.tests.is_empty())
+        .map(|r| r.def.id.as_str())
+        .collect();
+    let mut failed = 0;
+    for r in &results {
+        if !r.passed {
+            failed += 1;
+            println!(
+                "  FAIL {} — {}: {}",
+                r.rule_id,
+                r.name,
+                r.message.as_deref().unwrap_or("")
+            );
+        }
+    }
+    if !untested.is_empty() {
+        println!("  note: no tests for {}", untested.join(", "));
+    }
+    let coverage = cfg.rules.coverage_problems();
+    for c in &coverage {
+        println!("  POLICY {c}");
+    }
+    println!(
+        "{} tests: {} passed, {failed} failed{}",
+        results.len(),
+        results.len() - failed,
+        if coverage.is_empty() {
+            String::new()
+        } else {
+            format!(", {} coverage problems", coverage.len())
+        }
+    );
+    Ok(failed == 0 && coverage.is_empty())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let cli = Cli::parse();
+    let rules = cli.rules.as_deref();
+    let res: Result<bool> = match cli.cmd {
+        Cmd::Ui {
+            db,
+            port,
+            serve,
+            no_open,
+        } => {
+            if serve {
+                match config::load(rules) {
+                    Ok(cfg) => ui::serve_viewer(&db, port, !no_open, ui::explanations(&cfg.rules))
+                        .await
+                        .map(|()| true),
+                    Err(e) => Err(e),
+                }
+            } else {
+                ui::launch(&db, !no_open).map(|()| true)
+            }
+        }
+        Cmd::Dashboard { uid, gid } => dashboard::run_child(uid.zip(gid)).await.map(|()| true),
+        Cmd::Doctor => doctor::run(config::load(rules)),
+        Cmd::Rules {
+            cmd: RulesCmd::Check,
+        } => rules_check(rules),
+        Cmd::Replay {
+            file,
+            db,
+            json,
+            min_severity,
+        } => config::load(rules).and_then(|cfg| {
+            replay::run(
+                cfg,
+                replay::Options {
+                    file: &file,
+                    db: db.as_deref(),
+                    json,
+                    min_severity: min_severity.into(),
+                },
+            )
+            .map(|()| true)
+        }),
+        Cmd::Run {
+            db,
+            include_write,
+            include_task_read,
+            sample_raw,
+            allow_unsafe_paths,
+            all_users,
+            ui_port,
+            no_ui,
+            no_open,
+        } => match config::load(rules) {
+            Ok(cfg) => run::run(
+                cfg,
+                run::Options {
+                    db: &db,
+                    include_write,
+                    include_task_read,
+                    sample_raw,
+                    allow_unsafe_paths,
+                    all_users,
+                    ui_port: (!no_ui).then_some(ui_port),
+                    open_browser: !no_open,
+                },
+            )
+            .await
+            .map(|()| true),
+            Err(e) => Err(e),
+        },
+    };
+    match res {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

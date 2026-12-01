@@ -1,0 +1,55 @@
+# Actor recognition for attribution (docs/ARCHITECTURE.md §5).
+# Globs: `*` one segment, `**` any depth, `~` any user's home. Case-insensitive.
+# `args_regex` is matched against argv[0..=2] (interpreter + script), so an
+# editor opening a file named "claude" is not mistaken for the agent.
+
+ai_agents:
+  - name: claude-code
+    # native installer: ~/.local/bin/claude -> ~/.local/share/claude/versions/<v>
+    exe_glob: ["**/.local/share/claude/versions/*", "**/bin/claude"]
+    args_regex: '(^|/)claude$|@anthropic-ai/claude-code/'
+  - name: codex
+    exe_glob: ["**/bin/codex", "**/codex-*-apple-darwin", "**/@openai/codex/**"]
+    args_regex: '(^|/)codex$|@openai/codex/'
+  - name: gemini-cli
+    exe_glob: ["**/bin/gemini"]
+    args_regex: '(^|/)gemini$|@google/gemini-cli/'
+  - name: copilot-cli
+    args_regex: '@github/copilot/|(^|/)copilot$'
+  - name: cursor-agent
+    exe_glob: ["**/cursor-agent", "**/.local/share/cursor-agent/**"]
+    args_regex: '(^|/)cursor-agent$'
+  - name: aider
+    exe_glob: ["**/bin/aider"]
+    args_regex: '(^|/)aider$'
+  - name: opencode
+    exe_glob: ["**/bin/opencode"]
+    args_regex: '(^|/)opencode$'
+
+# VS Code-family IDEs share one extension host per window. A child process
+# running from an extension's directory is attributed to that extension with
+# high confidence; anything else the host does is "extension host" (none).
+ides:
+  - name: vscode
+    extension_host_exe_glob: ["**/Code Helper (Plugin).app/Contents/MacOS/*"]
+    extension_dirs: ["~/.vscode/extensions"]
+  - name: vscode-insiders
+    extension_host_exe_glob: ["**/Code - Insiders Helper (Plugin).app/Contents/MacOS/*"]
+    extension_dirs: ["~/.vscode-insiders/extensions"]
+  - name: cursor
+    extension_host_exe_glob: ["**/Cursor Helper (Plugin).app/Contents/MacOS/*"]
+    extension_dirs: ["~/.cursor/extensions"]
+  - name: windsurf
+    extension_host_exe_glob: ["**/Windsurf Helper (Plugin).app/Contents/MacOS/*"]
+    extension_dirs: ["~/.windsurf/extensions"]
+  - name: vscodium
+    extension_host_exe_glob: ["**/VSCodium Helper (Plugin).app/Contents/MacOS/*"]
+    extension_dirs: ["~/.vscode-oss/extensions"]
+  # JetBrains plugins run inside the IDE's JVM, so only processes a plugin
+  # spawns from its own directory can be pinned to it.
+  - name: jetbrains
+    extension_dirs: ["~/Library/Application Support/JetBrains/*/plugins"]
+
+# Static MCP servers. The inventory sensor (M5) adds the ones it discovers in
+# ~/.claude.json, .mcp.json, ~/.cursor/mcp.json and ~/.codex/config.toml.
+mcp_servers: []

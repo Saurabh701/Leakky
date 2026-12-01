@@ -1,0 +1,30 @@
+name: Bug report
+description: Leakky crashed, misbehaved, or the dashboard is wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Don't paste raw logs, the database, `eslogger-sample.ndjson` or `ui.token`.** They contain your file paths and commands. Use fake paths like `/Users/dev/...`.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `leakky doctor`
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: macOS version, chip, Leakky commit
+      placeholder: macOS 26.5, Apple silicon, abc1234
+    validations:
+      required: true

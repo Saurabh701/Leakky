@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leakky</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="bar">
+  <div class="brand">
+    <svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3z"/></svg>
+    <span>Leakky</span>
+  </div>
+  <div id="live" class="live" aria-live="polite"></div>
+  <nav id="ranges" class="seg" aria-label="Time range"></nav>
+  <button id="notify-btn" class="btn" type="button" aria-pressed="false">Notify me</button>
+  <button id="help-btn" class="btn" type="button">How to read this</button>
+</header>
+
+<main>
+  <section id="signin" class="signin" hidden>
+    <h1>You're signed out</h1>
+    <p>Leakky was restarted, or this browser hasn't signed in yet. Starting Leakky with <code>./start.sh</code> opens a signed-in tab automatically. If it's already running, run <code>sudo leakky ui</code> in a terminal. (It asks for your password so that other programs on this Mac can't sign in and hide alerts.)</p>
+  </section>
+
+  <section id="intro" class="intro" hidden>
+    <div>
+      <h2>What is Leakky?</h2>
+      <ul>
+        <li>It keeps an eye on what the programs on this Mac do, especially <strong>AI assistants</strong>, <strong>code editors and their add-ons</strong>, and <strong>anything you install</strong>.</li>
+        <li>It tells you when one of them touches your <strong>passwords, login keys or private files</strong>, sends data somewhere new, or sets itself up to run in the background.</li>
+        <li>It <strong>only watches and reports</strong>. It never blocks or deletes anything, and nothing it records leaves your Mac.</li>
+        <li>Most alerts are things you or your tools did on purpose. Each one explains what happened and what to do.</li>
+      </ul>
+    </div>
+    <button id="intro-ok" class="btn primary" type="button">Got it</button>
+  </section>
+
+  <section id="blind" class="blind" role="alert" hidden></section>
+
+  <section id="verdict" class="verdict" aria-live="polite"></section>
+
+  <section class="block">
+    <div class="block-h">
+      <div class="block-title">
+        <h2>Needs your attention</h2>
+        <div id="bulk" class="bulk"></div>
+      </div>
+      <p class="muted">Things worth a look, most important first. Click one to see what happened in plain words. If you expected it, click <strong>Yes, I expected it</strong> to hide it. If it's something an app always does, choose <strong>It's normal for…</strong> so Leakky stops showing it for that app.</p>
+    </div>
+    <div id="attention"></div>
+  </section>
+
+  <details class="block fold" id="muted-fold">
+    <summary><h2>Muted</h2><span class="muted" id="muted-n"></span></summary>
+    <p class="muted">Still recorded, just not shown above. When a mute ends, the alert comes back if it kept happening while muted.</p>
+    <div id="muted" class="notes"></div>
+  </details>
+
+  <details class="block fold" id="history-fold">
+    <summary><h2>Change history</h2><span class="muted" id="history-n"></span></summary>
+    <p class="muted">Every Dismiss, Mute and Unmute, and every mute that ran out. This list can't be edited. If you see changes you didn't make, something else on this Mac got into your dashboard: tell someone who handles security.</p>
+    <div id="history" class="notes"></div>
+  </details>
+
+  <details class="block fold" id="notes-fold">
+    <summary><h2>Other things Leakky noticed</h2><span class="muted" id="notes-n"></span></summary>
+    <p class="muted">Low-importance notes. Most are Leakky learning what's normal for each program during its first 7 days. Nothing to do unless one surprises you.</p>
+    <div id="notes" class="notes"></div>
+  </details>
+
+  <details class="block fold" id="overview-fold" open>
+    <summary><h2>Activity overview</h2><span class="muted">when things happened, and which programs were involved</span></summary>
+    <div class="strip" id="strip"></div>
+    <div class="card">
+      <div class="card-h">
+        <h3>When flagged things happened</h3>
+        <div class="legend" id="legend"></div>
+      </div>
+      <p class="muted small">Each bar is a slice of the time range you picked at the top. Coloured parts are things Leakky noticed, by importance. The grey shape behind shows how busy the Mac was.</p>
+      <div id="chart" class="chart"></div>
+      <div id="tip" class="tip" hidden></div>
+    </div>
+    <div class="card">
+      <div class="card-h"><h3>Programs that needed the most attention</h3></div>
+      <p class="muted small">A longer bar means more, or more serious, things recently. It fades over a day. Click a program to see everything it did.</p>
+      <div id="actors" class="list"></div>
+    </div>
+  </details>
+
+  <details class="block fold" id="raw-fold">
+    <summary><h2>Everything Leakky recorded</h2><span class="muted">for technical people: the full activity log</span></summary>
+    <div class="filters">
+      <label><span class="sr">Importance</span>
+        <select id="f-sev">
+          <option value="">All activity</option>
+          <option value="info">Anything flagged</option>
+          <option value="low">FYI and up</option>
+          <option value="medium">Review and up</option>
+          <option value="high">Check soon and up</option>
+          <option value="critical">Act now only</option>
+        </select>
+      </label>
+      <label><span class="sr">Kind</span><select id="f-kind"><option value="">All kinds</option></select></label>
+      <label><span class="sr">Program</span><select id="f-actor"><option value="">All programs</option></select></label>
+      <label class="search"><span class="sr">Search</span><input id="f-q" type="search" placeholder="Search files, commands, addresses…" autocomplete="off"></label>
+    </div>
+    <div class="table-wrap">
+      <table class="events">
+        <thead><tr><th>Time</th><th>Importance</th><th>Program</th><th>What happened</th></tr></thead>
+        <tbody id="events"></tbody>
+      </table>
+    </div>
+    <div class="more-row"><button id="more" class="btn" type="button">Load older</button><span id="events-n" class="muted"></span></div>
+  </details>
+</main>
+
+<aside id="drawer" class="drawer" hidden aria-labelledby="d-title">
+  <div class="drawer-h">
+    <h3 id="d-title"></h3>
+    <button id="d-close" class="btn" type="button">Close</button>
+  </div>
+  <div id="d-body" class="drawer-b"></div>
+</aside>
+
+<div id="toast" class="toast" role="status" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

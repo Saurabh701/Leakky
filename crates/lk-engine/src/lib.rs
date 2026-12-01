@@ -1,0 +1,595 @@
+//! Leakky engine: pre-filter → attribution → rules / baselines / correlator
+//! → scoring. Pure (no I/O): feed it [`Event`]s, get findings back. This is
+//! what makes `leakky replay` deterministic. See ARCHITECTURE §3 and §5–6.
+
+#![forbid(unsafe_code)]
+
+pub mod attribution;
+pub mod baseline;
+pub mod correlator;
+pub mod glob;
+pub mod rules;
+pub mod score;
+
+use attribution::{subject_pid, ActorResolver, ProcessTable};
+use baseline::{endpoint_key, Baselines, Feature};
+use correlator::{Correlator, CorrelatorConfig};
+use lk_schema::{Event, EventKind, Finding, TsMs};
+use rules::{fallback_actor, MatchInput, RuleSet};
+use score::RiskScores;
+
+/// Every `EventKind` serde tag, for validating rule `kind:` fields.
+pub const KIND_NAMES: &[&str] = &[
+    "process_exec",
+    "process_fork",
+    "process_exit",
+    "file_open",
+    "file_write",
+    "file_rename",
+    "file_unlink",
+    "file_create",
+    "net_connection",
+    "net_bytes",
+    "tcc_modify",
+    "persistence_added",
+    "persistence_removed",
+    "process_access",
+    "privilege_escalation",
+    "local_ipc",
+    "malware_detected",
+    "code_signature_invalidated",
+    "screen_sharing",
+    "inventory_changed",
+    "sensor_health",
+];
+
+/// Kinds that are always kept even when no rule names them: the process
+/// tree, network (baselines + correlator) and state changes.
+const ALWAYS_KEEP: &[&str] = &[
+    "process_exec",
+    "process_fork",
+    "process_exit",
+    "net_connection",
+    "net_bytes",
+    "tcc_modify",
+    "persistence_added",
+    "persistence_removed",
+    "malware_detected",
+    "code_signature_invalidated",
+    "screen_sharing",
+    "inventory_changed",
+    "sensor_health",
+];
+
+pub fn kind_name(k: &EventKind) -> &'static str {
+    match k {
+        EventKind::ProcessExec { .. } => "process_exec",
+        EventKind::ProcessFork { .. } => "process_fork",
+        EventKind::ProcessExit { .. } => "process_exit",
+        EventKind::FileOpen { .. } => "file_open",
+        EventKind::FileWrite { .. } => "file_write",
+        EventKind::FileRename { .. } => "file_rename",
+        EventKind::FileUnlink { .. } => "file_unlink",
+        EventKind::FileCreate { .. } => "file_create",
+        EventKind::NetConnection { .. } => "net_connection",
+        EventKind::NetBytes { .. } => "net_bytes",
+        EventKind::TccModify { .. } => "tcc_modify",
+        EventKind::PersistenceAdded { .. } => "persistence_added",
+        EventKind::PersistenceRemoved { .. } => "persistence_removed",
+        EventKind::ProcessAccess { .. } => "process_access",
+        EventKind::PrivilegeEscalation { .. } => "privilege_escalation",
+        EventKind::LocalIpc { .. } => "local_ipc",
+        EventKind::MalwareDetected { .. } => "malware_detected",
+        EventKind::CodeSignatureInvalidated => "code_signature_invalidated",
+        EventKind::ScreenSharing { .. } => "screen_sharing",
+        EventKind::InventoryChanged { .. } => "inventory_changed",
+        EventKind::SensorHealth { .. } => "sensor_health",
+    }
+}
+
+/// One-line human description of an event (used in finding details).
+pub fn describe(ev: &Event) -> String {
+    let who = ev
+        .process
+        .exe
+        .as_deref()
+        .map_or("?", |e| e.rsplit('/').next().unwrap_or(e));
+    let pid = ev.process.pid;
+    match &ev.kind {
+        EventKind::ProcessExec { child, .. } => {
+            let exe = child.exe.as_deref().unwrap_or("?");
+            if child.args.is_empty() {
+                format!("exec {exe} [pid {pid}]")
+            } else {
+                format!("exec {} [pid {pid}]", child.args.join(" "))
+            }
+        }
+        EventKind::ProcessFork { child_pid } => format!("{who}[{pid}] fork → {child_pid}"),
+        EventKind::ProcessExit { status } => match status {
+            Some(code) => format!("{who}[{pid}] exit {code}"),
+            None => format!("{who}[{pid}] exit"),
+        },
+        EventKind::FileOpen { path, access } => format!("{who}[{pid}] open({access:?}) {path}"),
+        EventKind::FileWrite { path } => format!("{who}[{pid}] write {path}"),
+        EventKind::FileRename { from, to } => format!("{who}[{pid}] rename {from} → {to}"),
+        EventKind::FileUnlink { path } => format!("{who}[{pid}] unlink {path}"),
+        EventKind::FileCreate { path } => format!("{who}[{pid}] create {path}"),
+        EventKind::NetConnection {
+            remote,
+            remote_host,
+            ..
+        } => match remote_host {
+            Some(h) => format!("{who}[{pid}] connect {h} ({remote})"),
+            None => format!("{who}[{pid}] connect {remote}"),
+        },
+        EventKind::NetBytes {
+            bytes_out,
+            bytes_in,
+            ..
+        } => format!("{who}[{pid}] sent {bytes_out} B, received {bytes_in} B"),
+        EventKind::TccModify {
+            service,
+            client,
+            granted,
+        } => {
+            format!(
+                "TCC {service} {} for {client}",
+                if *granted { "granted" } else { "revoked" }
+            )
+        }
+        EventKind::PersistenceAdded { item } => format!(
+            "persistence added: {} {}",
+            item.item_type,
+            item.path
+                .as_deref()
+                .or(item.program.as_deref())
+                .or(item.label.as_deref())
+                .unwrap_or("?")
+        ),
+        EventKind::PersistenceRemoved { item } => {
+            format!(
+                "persistence removed: {} {}",
+                item.item_type,
+                item.path.as_deref().unwrap_or("?")
+            )
+        }
+        EventKind::ProcessAccess { target_pid, access } => {
+            format!("{who}[{pid}] {access} on pid {target_pid}")
+        }
+        EventKind::PrivilegeEscalation {
+            method,
+            target_user,
+            success,
+        } => {
+            format!(
+                "{who}[{pid}] {method} → {} (success: {success:?})",
+                target_user.as_deref().unwrap_or("?")
+            )
+        }
+        EventKind::LocalIpc {
+            kind,
+            path_or_service,
+        } => format!("{who}[{pid}] {kind} {path_or_service}"),
+        EventKind::MalwareDetected { name, path } => {
+            format!("XProtect: {name} {}", path.as_deref().unwrap_or(""))
+        }
+        EventKind::InventoryChanged { item, change } => {
+            format!("{change:?} {} {} {}", item.item_type, item.host, item.id)
+        }
+        EventKind::SensorHealth {
+            sensor,
+            status,
+            detail,
+        } => {
+            format!(
+                "sensor {sensor:?} {status} {}",
+                detail.as_deref().unwrap_or("")
+            )
+        }
+        EventKind::CodeSignatureInvalidated => {
+            format!("{who}[{pid}] code signature invalidated")
+        }
+        EventKind::ScreenSharing {
+            source,
+            viewer,
+            success,
+            ..
+        } => format!(
+            "screen sharing attached from {} (viewer {}, success {success:?})",
+            source.as_deref().unwrap_or("?"),
+            viewer.as_deref().unwrap_or("?")
+        ),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub learning_window_ms: i64,
+    pub correlation: CorrelatorConfig,
+    /// How long exited processes stay in the table for late events.
+    pub process_grace_ms: i64,
+    /// File, local-IPC and process-access events by executables under these
+    /// prefixes are dropped early (Apple daemons and process tools; the
+    /// `open`/`xpc_connect`/`get_task_read` firehose).
+    pub drop_file_events_from: Vec<String>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            learning_window_ms: 7 * baseline::DAY_MS,
+            correlation: CorrelatorConfig::default(),
+            process_grace_ms: 10 * 60 * 1000,
+            // /bin/ps, top and lsof read every process's task info on each
+            // run (DataGrip polls ps: ~500 events in 8 min live). SIP keeps
+            // these binaries from being replaced.
+            drop_file_events_from: [
+                "/System/",
+                "/usr/libexec/",
+                "/usr/sbin/",
+                "/bin/ps",
+                "/usr/bin/top",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Processed {
+    /// The event, with `attribution` filled in when it was kept.
+    pub event: Event,
+    pub findings: Vec<Finding>,
+    /// False when the pre-filter dropped it (still used for the process tree).
+    pub keep: bool,
+}
+
+pub struct Engine {
+    pub cfg: EngineConfig,
+    pub table: ProcessTable,
+    pub resolver: ActorResolver,
+    pub rules: RuleSet,
+    pub baselines: Baselines,
+    pub correlator: Correlator,
+    pub scores: RiskScores,
+    last_gc: TsMs,
+    /// MCP servers reported by the inventory sensor, keyed by (client, name, config path).
+    mcp: std::collections::BTreeMap<(String, String, String), attribution::McpServerSpec>,
+}
+
+impl Engine {
+    pub fn new(cfg: EngineConfig, rules: RuleSet, resolver: ActorResolver) -> Self {
+        Self {
+            table: ProcessTable::new(),
+            baselines: Baselines::new(cfg.learning_window_ms),
+            correlator: Correlator::new(cfg.correlation.clone()),
+            scores: RiskScores::default(),
+            resolver,
+            rules,
+            cfg,
+            last_gc: 0,
+            mcp: Default::default(),
+        }
+    }
+
+    /// Keep the resolver's MCP list in sync with the inventory sensor.
+    fn track_inventory(&mut self, ev: &Event) {
+        let EventKind::InventoryChanged { item, change } = &ev.kind else {
+            return;
+        };
+        if item.item_type != "mcp_server" {
+            return;
+        }
+        let k = (
+            item.host.clone(),
+            item.id.clone(),
+            item.path.clone().unwrap_or_default(),
+        );
+        match (change, &item.command) {
+            (lk_schema::Change::Removed, _) | (_, None) => {
+                self.mcp.remove(&k);
+            }
+            (_, Some(cmd)) => {
+                self.mcp.insert(
+                    k,
+                    attribution::McpServerSpec {
+                        client: item.host.clone(),
+                        name: item.id.clone(),
+                        command: cmd.clone(),
+                        args: item.args.clone(),
+                    },
+                );
+            }
+        }
+        let specs: Vec<_> = self.mcp.values().cloned().collect();
+        self.resolver.set_dynamic_mcp(&specs);
+    }
+
+    /// Pre-filter (ARCHITECTURE §4.1).
+    /// - Lifecycle, network and state-change kinds are always kept (dropping
+    ///   tcc_modify from a /System daemon would blind us to T5).
+    /// - Other kinds are kept only if some enabled rule could match them.
+    /// - File and local-IPC events from Apple daemons are dropped, and the
+    ///   rest only if a rule's path glob could match.
+    fn wanted(&self, ev: &Event) -> bool {
+        let kind = kind_name(&ev.kind);
+        if ALWAYS_KEEP.contains(&kind) {
+            return true;
+        }
+        if !self.rules.kind_of_interest(kind) {
+            return false;
+        }
+        let paths = rules::event_paths(&ev.kind);
+        if !(kind.starts_with("file_") || kind == "local_ipc" || kind == "process_access") {
+            return true;
+        }
+        let exe = self
+            .table
+            .get(ev.process.pid)
+            .and_then(|p| p.exe.as_deref())
+            .or(ev.process.exe.as_deref());
+        if exe.is_some_and(|e| {
+            self.cfg
+                .drop_file_events_from
+                .iter()
+                .any(|p| e.starts_with(p.as_str()))
+        }) {
+            return false;
+        }
+        kind == "process_access" || paths.iter().any(|p| self.rules.path_of_interest(kind, p))
+    }
+
+    pub fn process(&mut self, mut ev: Event) -> Processed {
+        if ev.ts - self.last_gc > 60_000 {
+            self.table.gc(ev.ts, self.cfg.process_grace_ms);
+            self.last_gc = ev.ts;
+        }
+        self.table.observe(&ev);
+        self.track_inventory(&ev);
+        if !self.wanted(&ev) {
+            self.table.observe_after(&ev);
+            return Processed {
+                event: ev,
+                findings: vec![],
+                keep: false,
+            };
+        }
+
+        let pid = subject_pid(&ev);
+        // Sensors that only know a pid (net) get exe/signing from the table,
+        // so stored events and descriptions name the process.
+        if let Some(p) = self.table.get(ev.process.pid) {
+            if ev.process.exe.is_none() {
+                ev.process.exe = p.exe.clone();
+                ev.process.ppid = ev.process.ppid.or(p.ppid);
+                ev.process.signing_id = ev
+                    .process
+                    .signing_id
+                    .clone()
+                    .or_else(|| p.signing_id.clone());
+                ev.process.team_id = ev.process.team_id.clone().or_else(|| p.team_id.clone());
+            }
+        }
+        let resolved = self.resolver.resolve_with_owner(&self.table, pid);
+        let owner_pid = resolved.as_ref().map_or(pid, |(_, o)| *o);
+        let attribution = resolved.map(|(a, _)| a);
+        let (actor, confidence) = attribution.as_ref().map_or_else(
+            || (fallback_actor(&ev), lk_schema::Confidence::Low),
+            |a| (a.actor.clone(), a.confidence),
+        );
+        let key = actor.key();
+        self.baselines.touch(&actor, ev.ts);
+
+        let remote_feature = match &ev.kind {
+            EventKind::NetConnection {
+                remote,
+                remote_host,
+                ..
+            } => Some(Feature::Remote(endpoint_key(
+                remote,
+                remote_host.as_deref(),
+            ))),
+            _ => None,
+        };
+        let remote_is_new = remote_feature
+            .as_ref()
+            .map(|f| self.baselines.is_new(&key, f));
+
+        let subject = self.table.get(pid);
+        let input = MatchInput {
+            event: &ev,
+            subject,
+            attribution: attribution.as_ref(),
+            remote_is_new,
+        };
+        let mut findings = self.rules.evaluate(&input);
+        let (subject_exe, subject_args) = {
+            let s = input.subject();
+            (s.exe.map(str::to_owned), s.args.to_vec())
+        };
+
+        // Baseline features.
+        let mut features: Vec<Feature> = remote_feature.into_iter().collect();
+        if let EventKind::ProcessExec { .. } = ev.kind {
+            if let Some(exe) = &subject_exe {
+                features.push(Feature::Child(
+                    exe.rsplit('/').next().unwrap_or(exe).to_owned(),
+                ));
+            }
+        }
+        for f in &findings {
+            if f.tags.iter().any(|t| t == "credential-access") {
+                features.push(Feature::PathClass(f.rule_id.clone()));
+            }
+        }
+        let mut extra = vec![];
+        for f in features {
+            let path_class = matches!(f, Feature::PathClass(_));
+            if let Some(n) = self.baselines.observe(&actor, confidence, f, ev.ts) {
+                // A rule already reported the sensitive read; just learn it.
+                if !path_class {
+                    extra.push(n);
+                }
+            }
+        }
+
+        let scope = format!("{key}#{owner_pid}");
+        let seq = self.correlator.observe_scoped(
+            &scope,
+            &ev,
+            attribution.as_ref(),
+            &actor,
+            confidence,
+            &findings,
+            subject_exe.as_deref(),
+            &subject_args,
+            remote_is_new,
+        );
+        findings.extend(extra);
+        findings.extend(seq);
+        for f in &findings {
+            self.scores.add(&f.actor.key(), f.severity, f.ts);
+        }
+
+        self.table.observe_after(&ev);
+        ev.attribution = attribution;
+        Processed {
+            event: ev,
+            findings,
+            keep: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use attribution::ActorsConfig;
+    use lk_schema::{FileAccess, ProcessRef, Severity, Source, SCHEMA_VERSION};
+
+    fn engine() -> Engine {
+        let rules = RuleSet::from_sources(&[(
+            "t.yaml".into(),
+            r#"
+- id: CRED
+  title: aws creds
+  severity: high
+  when: {kind: file_open, path_glob: "~/.aws/credentials"}
+  tags: [credential-access]
+"#
+            .into(),
+        )])
+        .unwrap();
+        let resolver = ActorResolver::new(&ActorsConfig::default()).unwrap();
+        Engine::new(EngineConfig::default(), rules, resolver)
+    }
+
+    fn open(exe: &str, path: &str) -> Event {
+        Event {
+            v: SCHEMA_VERSION,
+            ts: 1,
+            source: Source::Replay,
+            process: ProcessRef {
+                pid: 5,
+                exe: Some(exe.into()),
+                ..Default::default()
+            },
+            kind: EventKind::FileOpen {
+                path: path.into(),
+                access: FileAccess::Read,
+            },
+            attribution: None,
+        }
+    }
+
+    #[test]
+    fn prefilter_drops_uninteresting_and_apple_file_events() {
+        let mut e = engine();
+        assert!(!e.process(open("/bin/cat", "/Users/a/notes.txt")).keep);
+        assert!(
+            !e.process(open("/System/Library/mds", "/Users/a/.aws/credentials"))
+                .keep
+        );
+        let p = e.process(open("/bin/cat", "/Users/a/.aws/credentials"));
+        assert!(p.keep);
+        assert_eq!(p.findings.len(), 1);
+        assert_eq!(p.findings[0].severity, Severity::High);
+        assert!(p.event.attribution.is_some());
+        assert!(e.scores.get("bin:/bin/cat", 1) > 0.0);
+    }
+
+    #[test]
+    fn prefilter_drops_kinds_no_rule_wants() {
+        let mut e = engine();
+        let xpc = Event {
+            kind: EventKind::LocalIpc {
+                kind: "xpc".into(),
+                path_or_service: "com.apple.x".into(),
+            },
+            ..open("/Applications/X.app/Contents/MacOS/X", "/unused")
+        };
+        assert!(!e.process(xpc).keep, "no rule uses local_ipc");
+        let tcc = Event {
+            kind: EventKind::TccModify {
+                service: "kTCCServiceCamera".into(),
+                client: "com.x".into(),
+                granted: true,
+            },
+            ..open("/System/Library/tccd", "/unused")
+        };
+        assert!(e.process(tcc).keep, "state changes are always kept");
+    }
+
+    #[test]
+    fn two_instances_of_one_app_do_not_correlate() {
+        // A keychain read by Chrome #1 must not pair with Chrome #2's traffic.
+        let rules = RuleSet::from_sources(&[(
+            "t.yaml".into(),
+            "- {id: KC, title: kc, severity: high, when: {kind: file_open, path_glob: \"~/Library/Keychains/*.keychain-db\"}, tags: [keychain]}".into(),
+        )])
+        .unwrap();
+        let mut e = Engine::new(
+            EngineConfig::default(),
+            rules,
+            ActorResolver::new(&ActorsConfig::default()).unwrap(),
+        );
+        let chrome = |pid| ProcessRef {
+            pid,
+            exe: Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into()),
+            signing_id: Some("com.google.Chrome".into()),
+            ..Default::default()
+        };
+        let read = Event {
+            process: chrome(1),
+            kind: EventKind::FileOpen {
+                path: "/Users/a/Library/Keychains/login.keychain-db".into(),
+                access: FileAccess::Read,
+            },
+            ..open("/x", "/y")
+        };
+        assert_eq!(e.process(read).findings.len(), 1);
+        let conn = |pid| Event {
+            ts: 2,
+            process: chrome(pid),
+            kind: EventKind::NetConnection {
+                proto: lk_schema::NetProto::Tcp,
+                local: None,
+                remote: "203.0.113.1:443".into(),
+                remote_host: None,
+                state: None,
+            },
+            ..open("/x", "/y")
+        };
+        let other = e.process(conn(2));
+        assert!(
+            !other.findings.iter().any(|f| f.rule_id == "LK-SEQ-005"),
+            "other instance"
+        );
+        let same = e.process(conn(1));
+        assert!(
+            same.findings.iter().any(|f| f.rule_id == "LK-SEQ-005"),
+            "same instance still fires"
+        );
+    }
+}

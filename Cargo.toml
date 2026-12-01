@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lk-schema",
+    "crates/lk-sensors",
+    "crates/lk-engine",
+    "crates/lk-store",
+    "crates/leakky",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+repository = "https://github.com/Saurabh701/Leakky"
+rust-version = "1.89"
+
+[workspace.dependencies]
+lk-schema = { path = "crates/lk-schema" }
+lk-sensors = { path = "crates/lk-sensors" }
+lk-engine = { path = "crates/lk-engine" }
+lk-store = { path = "crates/lk-store" }
+
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Pure-Rust YAML (replaces serde_yaml, whose parser unsafe-libyaml is
+# unmaintained, RUSTSEC-2024-0449, and full of unsafe code in a root process).
+serde-saphyr = { version = "=2.1.1", default-features = false, features = ["deserialize"] }
+regex = "1"
+libc = "0.2"
+toml = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "io-std", "net", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+# A security tool running as root: an arithmetic overflow should stop the
+# task (health shows the sensor down), not silently wrap.
+overflow-checks = true

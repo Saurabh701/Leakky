@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Leakky system daemon (v1 service mode, docs/ARCHITECTURE.md §9).
+  Installed by ./install.sh, which also copies the binary and rules to
+  root-owned locations and walks you through Full Disk Access for
+  /usr/local/libexec/leakky/leakky. Remove with ./install.sh --uninstall.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.leakky.daemon</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/leakky/leakky</string>
+        <string>run</string>
+        <string>--no-open</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- Restart if it exits with an error (e.g. eslogger died); stay stopped after a clean SIGTERM. -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>RUST_LOG</key>
+        <string>info</string>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/Leakky/leakky.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/Leakky/leakky.log</string>
+</dict>
+</plist>

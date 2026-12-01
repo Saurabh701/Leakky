@@ -1,0 +1,31 @@
+name: False positive or missed detection
+description: An alert fired for something harmless, or something risky wasn't flagged
+labels: [rules]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Use fake paths and never paste real tokens, logs or the database.** The dashboard's "Copy details" text is fine to share once you've checked it.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Which is it?
+      options: [False positive (harmless thing flagged), Missed detection (risky thing not flagged)]
+    validations:
+      required: true
+  - type: input
+    id: rule
+    attributes:
+      label: Rule id (if any)
+      placeholder: LK-FILE-004
+  - type: textarea
+    id: what
+    attributes:
+      label: What the program did, and why it's harmless (or risky)
+    validations:
+      required: true
+  - type: input
+    id: program
+    attributes:
+      label: Program and version
+      placeholder: e.g. an editor add-on, an AI assistant, a CLI tool

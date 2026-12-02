@@ -143,11 +143,25 @@ fn check_paths(data_dir: &Path, rules_dir: Option<&Path>) -> Vec<String> {
     problems
 }
 
-/// Below this much free disk (or above this DB size), keep only events that
-/// explain a finding. A program could otherwise fill the disk to make the
-/// daemon fail.
+/// Below this much free disk, keep only events that explain a finding. A
+/// program could otherwise fill the disk to make the daemon fail.
 const MIN_FREE_BYTES: u64 = 2 << 30;
-const MAX_DB_BYTES: u64 = 8 << 30;
+
+/// Storage budget: the database plus its write-ahead log stays under 60 MB.
+/// Checked every minute: above 45 MB the oldest routine activity is deleted
+/// down to 40 MB and the space is returned to the disk. Peak growth is a few
+/// MB a minute, so the gap to 60 MB is the safety margin; above 55 MB only
+/// activity behind a finding is stored until the next trim.
+pub const STORAGE_CAP: u64 = 60 << 20;
+const TRIM_ABOVE: u64 = 45 << 20;
+const TRIM_TO: u64 = 40 << 20;
+const STORE_ONLY_FINDINGS_ABOVE: u64 = 55 << 20;
+// The thresholds must stay in this order, or the cap isn't protected.
+const _: () = assert!(
+    TRIM_TO < TRIM_ABOVE
+        && TRIM_ABOVE < STORE_ONLY_FINDINGS_ABOVE
+        && STORE_ONLY_FINDINGS_ABOVE < STORAGE_CAP
+);
 const STORAGE: &str = "Saving what Leakky notices";
 
 /// Free bytes on the volume holding `dir` (via df: no unsafe statvfs).
@@ -175,20 +189,32 @@ fn db_bytes(db: &Path) -> u64 {
         .sum()
 }
 
-/// Why storage is constrained right now, if it is.
-fn storage_problem(free: Option<u64>, db: u64) -> Option<String> {
-    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
-    let why = if let Some(f) = free.filter(|f| *f < MIN_FREE_BYTES) {
-        format!("only {:.1} GB free on the disk", gb(f))
-    } else if db > MAX_DB_BYTES {
-        format!("Leakky's database reached {:.1} GB", gb(db))
-    } else {
-        return None;
-    };
+/// Why storage is constrained right now, if it is. (Leakky's own 60 MB
+/// budget isn't a problem: it's enforced quietly by trimming.)
+fn storage_problem(free: Option<u64>) -> Option<String> {
+    let f = free.filter(|f| *f < MIN_FREE_BYTES)?;
     Some(format!(
-        "{why}, so only activity behind a finding is being kept and the raw activity log has gaps. \
-         If you didn't expect this, look for something filling the disk."
+        "only {:.1} GB free on the disk, so only activity behind a finding is being kept and the raw \
+         activity log has gaps. If you didn't expect this, look for something filling the disk.",
+        f as f64 / (1u64 << 30) as f64
     ))
+}
+
+/// Trim the database to its budget, logging what went.
+fn trim(store: &mut Store, db: &Path, why: &str) {
+    let before = db_bytes(db);
+    match store.enforce_budget(TRIM_TO) {
+        Ok(st) if st != lk_store::BudgetStats::default() => tracing::info!(
+            ?st,
+            why,
+            "storage budget: {} -> {} (cap {})",
+            crate::cleanup::mb(before),
+            crate::cleanup::mb(db_bytes(db)),
+            crate::cleanup::mb(STORAGE_CAP)
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %format!("{e:#}"), "storage budget"),
+    }
 }
 
 /// Events from other people's processes are ignored unless `--all-users`:
@@ -198,6 +224,35 @@ fn watched_process(uid: Option<u32>, console: Option<u32>) -> bool {
     match uid {
         Some(u) if u >= 501 => Some(u) == console,
         _ => true,
+    }
+}
+
+/// The signals that stop the daemon cleanly, and how each is recorded in
+/// the run state (shown as "Leakky was not running" at the next start).
+struct StopSignals {
+    int: tokio::signal::unix::Signal,
+    term: tokio::signal::unix::Signal,
+    /// Closing the terminal that runs ./start.sh. Unhandled, it killed the
+    /// daemon without recording a stop, so it was reported as "stopped
+    /// unexpectedly".
+    hup: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            int: signal(SignalKind::interrupt())?,
+            term: signal(SignalKind::terminate())?,
+            hup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    async fn next(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.int.recv() => "stopped with Ctrl-C",
+            _ = self.term.recv() => "stopped by SIGTERM: launchctl, a system shutdown, or `kill`",
+            _ = self.hup.recv() => "its terminal window was closed",
+        }
     }
 }
 
@@ -233,7 +288,7 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
         bail!("`leakky run` needs root and Full Disk Access (for eslogger). Try `sudo leakky run`; `leakky doctor` shows what's missing.");
     }
     // One daemon per data directory: two would double the eslogger cost and
-    // write the same DB (seen live: an old instance kept the dashboard port).
+    // write the same DB (and an old instance would keep the dashboard port).
     let data_dir =
         o.db.parent()
             .filter(|d| !d.as_os_str().is_empty())
@@ -276,6 +331,12 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
     }
     let mut pl = Pipeline::new(engine, store);
     let nb = pl.load_baselines()?;
+    // Bring the database within its 60 MB budget before watching (an older
+    // database can be far bigger; the first trim also converts it so space
+    // can be returned without rewriting the file from then on).
+    if db_bytes(o.db) > TRIM_ABOVE || !pl.store.incremental().unwrap_or(true) {
+        trim(&mut pl.store, o.db, "at start-up");
+    }
     // Did the previous run end normally? A gap in monitoring is evidence.
     let (mut runstate, gap) = crate::runstate::Tracker::start(data_dir, now_ms());
     if let Some(f) = gap {
@@ -387,10 +448,11 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
     let mut health_tick = tokio::time::interval(std::time::Duration::from_secs(10));
     let mut reported: Vec<(&'static str, String)> = vec![];
 
-    let mut sigint = signal(SignalKind::interrupt())?;
-    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut stops = StopSignals::new()?;
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
     let mut last_prune = 0i64;
+    let retention = Retention::default();
+    let started = now_ms();
     let mut stop_reason: Option<&str> = None;
     let mut store_failing = false;
     // Who's at the screen (refreshed every 10 s); see `watched_process`.
@@ -485,6 +547,8 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                     dropped = st.dropped,
                     findings,
                     processes = pl.engine.table.len(),
+                    not_stored = st.not_stored,
+                    db_kb = db_bytes(o.db) / 1024,
                     %top,
                     "stats"
                 );
@@ -499,6 +563,8 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                     "findings": findings,
                     "processes": pl.engine.table.len(),
                     "by_kind": st.by_kind,
+                    "not_stored": st.not_stored,
+                    "db_bytes": db_bytes(o.db),
                 });
                 if let Some(s) = sensors {
                     l["sensors"] = s;
@@ -506,14 +572,19 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                 drop(l);
                 last_events = st.events;
                 runstate.alive(now_ms());
-                let problem = storage_problem(free_bytes(data_dir), db_bytes(o.db));
-                if problem.is_some() != pl.saving_space {
+                if db_bytes(o.db) > TRIM_ABOVE {
+                    trim(&mut pl.store, o.db, "over 45 MB");
+                }
+                let problem = storage_problem(free_bytes(data_dir));
+                let saving = problem.is_some() || db_bytes(o.db) > STORE_ONLY_FINDINGS_ABOVE;
+                if saving != pl.saving_space {
                     match &problem {
                         Some(p) => tracing::warn!("storage: {p}"),
-                        None => tracing::info!("storage: enough space again, storing everything"),
+                        None if saving => tracing::warn!("storage: near the 60 MB cap, storing only activity behind findings until the next trim"),
+                        None => tracing::info!("storage: storing everything again"),
                     }
                 }
-                pl.saving_space = problem.is_some();
+                pl.saving_space = saving;
                 if !store_failing {
                     health.condition("storage", STORAGE, problem.map(|p| ("degraded", p)), now_ms());
                 }
@@ -553,18 +624,50 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                 if let Err(e) = pl.save_baselines(now) {
                     tracing::warn!(error = %format!("{e:#}"), "saving baselines");
                 }
+                if let Some(why) = crate::cleanup::due(
+                    now,
+                    runstate.state.last_cleanup,
+                    started,
+                    crate::cleanup::local_hour(),
+                    pl.saving_space,
+                ) {
+                    // Delete, then give the space back to the disk.
+                    let before = crate::cleanup::db_size(o.db);
+                    match pl.store.prune(now, retention) {
+                        Ok(st) => {
+                            let shrunk = if pl.store.incremental().unwrap_or(false)
+                                || crate::cleanup::can_compact(free_bytes(data_dir), before)
+                            {
+                                pl.store.compact().map(|()| true)
+                            } else {
+                                Ok(false)
+                            };
+                            let after = crate::cleanup::db_size(o.db);
+                            match shrunk {
+                                Ok(true) => tracing::info!(?why, removed = ?st, "daily clean-up: database {} -> {}", crate::cleanup::mb(before), crate::cleanup::mb(after)),
+                                Ok(false) => tracing::warn!(?why, removed = ?st, "daily clean-up: removed old records, but not enough free disk to shrink the database ({})", crate::cleanup::mb(before)),
+                                Err(e) => tracing::warn!(?why, error = %format!("{e:#}"), "daily clean-up: shrinking the database failed"),
+                            }
+                        }
+                        Err(e) => tracing::warn!(error = %format!("{e:#}"), "daily clean-up"),
+                    }
+                    runstate.cleaned(now);
+                    last_prune = now;
+                }
                 if now - last_prune > 3_600_000 {
-                    match pl.store.prune(now, Retention::default()) {
+                    match pl.store.prune(now, retention) {
                         Ok(st) => tracing::info!(?st, "retention prune"),
                         Err(e) => tracing::warn!(error = %format!("{e:#}"), "retention prune"),
                     }
                     last_prune = now;
                 }
             }
-            _ = sigint.recv() => { stop_reason = Some("stopped with Ctrl-C"); break }
-            _ = sigterm.recv() => { stop_reason = Some("stopped by SIGTERM: launchctl, a system shutdown, or `kill`"); break }
+            why = stops.next() => { stop_reason = Some(why); break }
         }
     }
+    // Record the stop first: everything after this can fail or be cut short
+    // (and the next start reports a missing record as "stopped unexpectedly").
+    runstate.stopped(now_ms(), stop_reason.unwrap_or("all sensors stopped"));
     let n = pl.save_baselines(now_ms())?;
     tracing::info!(
         baselines = n,
@@ -578,7 +681,6 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
     for (_, abort) in handles {
         abort.abort();
     }
-    runstate.stopped(now_ms(), stop_reason.unwrap_or("all sensors stopped"));
     if stop_reason.is_none() {
         // Non-zero so launchd (KeepAlive SuccessfulExit=false) restarts us.
         bail!("all sensors stopped");
@@ -624,16 +726,34 @@ mod tests {
         assert!(!watched_process(Some(501), None), "nobody at the screen");
     }
 
+    #[tokio::test]
+    async fn closing_the_terminal_is_a_clean_stop() {
+        let mut stops = super::StopSignals::new().unwrap();
+        // Send ourselves a real SIGHUP (handled now, so it can't kill the test).
+        let ok = std::process::Command::new("/bin/kill")
+            .args(["-HUP", &std::process::id().to_string()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let why = tokio::time::timeout(std::time::Duration::from_secs(5), stops.next())
+            .await
+            .expect("SIGHUP is handled");
+        assert_eq!(why, "its terminal window was closed");
+    }
+
     #[test]
     fn storage_guard() {
-        use super::{storage_problem, MAX_DB_BYTES, MIN_FREE_BYTES};
-        assert_eq!(storage_problem(Some(MIN_FREE_BYTES * 10), 1 << 20), None);
-        assert!(storage_problem(Some(MIN_FREE_BYTES - 1), 0)
+        use super::{storage_problem, MIN_FREE_BYTES};
+        assert_eq!(storage_problem(Some(MIN_FREE_BYTES * 10)), None);
+        assert!(storage_problem(Some(MIN_FREE_BYTES - 1))
             .unwrap()
             .contains("GB free"));
-        assert!(storage_problem(None, MAX_DB_BYTES + 1)
-            .unwrap()
-            .contains("database reached"));
+        assert_eq!(
+            storage_problem(None),
+            None,
+            "unknown free space isn't an alarm"
+        );
         assert!(super::free_bytes(std::path::Path::new("/")).is_some_and(|b| b > 0));
     }
 

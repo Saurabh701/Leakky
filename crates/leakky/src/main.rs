@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod cleanup;
 mod config;
 mod dashboard;
 mod doctor;
@@ -189,6 +190,10 @@ async fn main() -> ExitCode {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .with_writer(std::io::stderr)
+        // If stderr goes away (e.g. the `tee` in ./start.sh is stopped by
+        // Ctrl-C), a failed log write must not be reported with eprintln!:
+        // that panics on the same broken pipe and takes the daemon down.
+        .log_internal_errors(false)
         .init();
     let cli = Cli::parse();
     let rules = cli.rules.as_deref();

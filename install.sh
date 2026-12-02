@@ -103,6 +103,13 @@ migrate_old_name() {
     echo "Moving your data from $OLD_DATA to ${DATA}…"
     sudo mv "$OLD_DATA" "$DATA"
   fi
+  # The database file kept its old name inside the moved folder.
+  if sudo test -f "$DATA/leakguard.db" && ! sudo test -e "$DATA/leakky.db"; then
+    echo "Renaming your database to leakky.db…"
+    for sfx in "" -wal -shm; do
+      if sudo test -f "$DATA/leakguard.db$sfx"; then sudo mv "$DATA/leakguard.db$sfx" "$DATA/leakky.db$sfx"; fi
+    done
+  fi
   if sudo test -d "$OLD_LOGS" && ! sudo test -e "$LOGS"; then
     sudo mv "$OLD_LOGS" "$LOGS"
   fi

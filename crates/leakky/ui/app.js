@@ -273,6 +273,12 @@ const explain = (ruleId) => state.rules[ruleId] || {};
 /** What a sensitive file is, in words a non-developer recognises. Matched on
  *  the ~-shortened path; first match wins. */
 const PATH_WORDS = [
+  [/Local Extension Settings\/|Sync Extension Settings\/|\/IndexedDB\/|moz-extension/, "your browser extensions' data, which includes crypto wallets like MetaMask"],
+  [/exodus\.wallet|atomic\/Local Storage|Ledger Live|@trezor|\/Guarda\/|\/Coinomi\/|Daedalus|wallet\.dat|\/[Ww]allets\/|\/keystores?\/|\.config\/solana\/|sui\.keystore|\.aptos\/config|\.near-credentials/, "a crypto wallet's keys"],
+  [/1password|Bitwarden|Enpass|\.kdbx$/i, "your password manager's data"],
+  [/Telegram|\/discord[^/]*\/|\/Slack\/(Cookies|Local Storage)|\/Signal\/|WhatsApp/, "your chat app's sign-in data"],
+  [/NoteStore\.sqlite/, "your Notes"],
+  [/\/Messages\/chat\.db/, "your Messages"],
   [/^~\/\.ssh\/(id_|.*key)/, "your SSH key, which logs you in to servers and GitHub"],
   [/^~\/\.ssh\//, "your SSH settings"],
   [/^~\/\.aws\//, "your Amazon Web Services login"],
@@ -499,6 +505,18 @@ function blindSensors(health) {
   return list.filter((s) => !s.ok);
 }
 
+/** What to do, matched to what's wrong: disk space or a sensor. */
+function blindHint(blind) {
+  const storage = blind.some((s) => s.name === "storage");
+  const sensors = blind.some((s) => s.name !== "storage");
+  const parts = [];
+  if (storage)
+    parts.push("To fix the storage warning, free up disk space (empty the Bin, delete large files you don't need). It clears by itself within a minute once more than 2 GB is free; no restart needed.");
+  if (sensors)
+    parts.push("A sensor problem usually clears by itself within a minute. If it stays, restart Leakky. If that doesn't help, a macOS update may have changed something, or Leakky's Full Disk Access permission was switched off (System Settings → Privacy & Security → Full Disk Access).");
+  return parts.join(" ");
+}
+
 function renderBlind(blind) {
   const el = $("blind");
   el.hidden = !blind.length;
@@ -514,11 +532,14 @@ function renderBlind(blind) {
           h("span", { text: `: ${SENSOR_STATE[s.status] || s.status}` }),
           s.detail ? h("span", { className: "muted", text: ` (${s.detail})` }) : null,
           h("span", { className: "muted", text: ` · since ${clock(s.since)}` })))),
-      h("p", { className: "muted small", text: "Usually this clears by itself within a minute. If it stays, restart Leakky. If that doesn't help, a macOS update may have changed something, or Leakky's Full Disk Access permission was switched off (System Settings → Privacy & Security → Full Disk Access)." })),
+      h("p", { className: "muted small", text: blindHint(blind) })),
   );
 }
 
-function renderVerdict(sum, attention, startedAt, blind, mutedCount) {
+function renderVerdict(sum, attention, startedAt, blind, mutedCount, checked) {
+  // Only flagged activity is stored, so the stored count isn't "how much was
+  // checked"; the live daemon's own counter is.
+  const checkedNote = checked ? `Since it started, Leakky checked ${fmtN.format(checked)} actions on this Mac` : "Leakky checked this Mac's activity";
   const current = startedAt ? attention.filter((a) => a.last_ts >= startedAt) : attention;
   const older = attention.length - current.length;
   const n = current.length;
@@ -529,11 +550,11 @@ function renderVerdict(sum, attention, startedAt, blind, mutedCount) {
   let next = "";
   if (!n && blind.length) {
     title = "Nothing found so far, but Leakky isn't seeing everything";
-    body = `In ${rangeWords()} Leakky recorded ${fmtN.format(sum.events)} actions by ${fmtN.format(sum.actors)} programs, and nothing looked wrong. Part of it isn't working right now (see above), so treat this as incomplete.${olderNote}`;
+    body = `${checkedNote}, and nothing looked wrong. Part of it isn't working right now (see above), so treat this as incomplete.${olderNote}`;
   } else if (!n) {
     title = "Nothing needs your attention";
     next = "You don't need to do anything. Leave this page open (or turn on “Notify me”) and Leakky will tell you if something comes up.";
-    body = `In ${rangeWords()} Leakky recorded ${fmtN.format(sum.events)} actions by ${fmtN.format(sum.actors)} programs. Nothing new looked like a leak, a stolen credential, or something setting itself up to run in the background.${olderNote}`;
+    body = `${checkedNote}. Nothing new looked like a leak, a stolen credential, or something setting itself up to run in the background.${olderNote}`;
   } else {
     const top = current[0];
     const ex = explain(top.rule_id);
@@ -930,7 +951,7 @@ function renderStrip(sum) {
 function renderLegend() {
   const items = ["critical", "high", "medium", "low"].map((s) => h("span", {}, h("i", { style: `--c: var(--${s})` }), LEVEL[s].word));
   items.push(
-    h("span", {}, h("i", { style: "--c: var(--volume)" }), "all activity"),
+    h("span", {}, h("i", { style: "--c: var(--volume)" }), "stored activity"),
     h("label", {}, h("input", { type: "checkbox", checked: state.showInfo, onchange: (e) => { state.showInfo = e.target.checked; refresh(); } }), " include learning notes"),
   );
   $("legend").replaceChildren(...items);
@@ -1227,7 +1248,7 @@ async function refresh(resetEvents) {
     const blind = blindSensors(health);
     renderLive(health);
     renderBlind(blind);
-    renderVerdict(sum, attention, health.started_at, blind, muted.length);
+    renderVerdict(sum, attention, health.started_at, blind, muted.length, health.stats && health.stats.events);
     trackNew(attention);
     renderAttention(attention, health.now, health.started_at);
     renderNotes(notes, health.now);

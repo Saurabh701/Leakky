@@ -21,6 +21,9 @@ pub struct RunState {
     pub alive_at: TsMs,
     /// Set on a clean stop: (when, how).
     pub stopped: Option<(TsMs, String)>,
+    /// Last daily clean-up (kept across restarts).
+    #[serde(default)]
+    pub last_cleanup: Option<TsMs>,
 }
 
 pub struct Tracker {
@@ -43,10 +46,16 @@ impl Tracker {
                 started_at: now,
                 alive_at: now,
                 stopped: None,
+                last_cleanup: prev.as_ref().and_then(|p| p.last_cleanup),
             },
         };
         t.save();
         (t, prev.map(|p| gap_finding(&p, now)))
+    }
+
+    pub fn cleaned(&mut self, now: TsMs) {
+        self.state.last_cleanup = Some(now);
+        self.save();
     }
 
     pub fn alive(&mut self, now: TsMs) {
@@ -84,10 +93,10 @@ fn when(ts: TsMs) -> String {
 fn span(ms: i64) -> String {
     let m = ms.max(0) / 60_000;
     match m {
-        0 => "under a minute".into(),
-        1..=89 => format!("{m} min"),
-        90..=2879 => format!("{:.1} hours", m as f64 / 60.0),
-        _ => format!("{} days", m / 1440),
+        0 => "less than a minute".into(),
+        1..=89 => format!("about {m} min"),
+        90..=2879 => format!("about {:.1} hours", m as f64 / 60.0),
+        _ => format!("about {} days", m / 1440),
     }
 }
 
@@ -105,7 +114,7 @@ fn gap_finding(prev: &RunState, now: TsMs) -> Finding {
             Severity::Medium,
             format!(
                 "The previous Leakky (pid {}) was last seen running at {} and never recorded stopping. \
-                 Nothing was monitored for about {} until it started again.",
+                 Nothing was monitored for {} until it started again.",
                 prev.pid,
                 when(prev.alive_at),
                 span(now - prev.alive_at)
@@ -116,7 +125,7 @@ fn gap_finding(prev: &RunState, now: TsMs) -> Finding {
             "Leakky was not running",
             Severity::Low,
             format!(
-                "Leakky was stopped at {} ({how}). Nothing was monitored for about {} until it started again.",
+                "Leakky was stopped at {} ({how}). Nothing was monitored for {} until it started again.",
                 when(*at),
                 span(now - at)
             ),
@@ -167,6 +176,28 @@ mod tests {
             "{}",
             f.detail
         );
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn last_cleanup_survives_restarts() {
+        let d = std::env::temp_dir().join(format!("lk-rs-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (mut t, _) = Tracker::start(&d, 1_000);
+        assert_eq!(t.state.last_cleanup, None);
+        t.cleaned(5_000);
+        t.stopped(6_000, "Ctrl-C");
+        let (t, _) = Tracker::start(&d, 7_000);
+        assert_eq!(t.state.last_cleanup, Some(5_000));
+        // an old run-state file without the field still loads
+        std::fs::write(
+            d.join("run-state.json"),
+            r#"{"pid":1,"started_at":1,"alive_at":2,"stopped":null}"#,
+        )
+        .unwrap();
+        let (t, gap) = Tracker::start(&d, 9_000);
+        assert_eq!(t.state.last_cleanup, None);
+        assert!(gap.is_some());
         std::fs::remove_dir_all(d).ok();
     }
 }

@@ -11,7 +11,7 @@ pub struct Stats {
     pub events: u64,
     pub kept: u64,
     pub dropped: u64,
-    /// Events not stored because of `Pipeline::saving_space`.
+    /// Events checked but not written to disk (nothing flagged them).
     pub not_stored: u64,
     pub findings: BTreeMap<Severity, u64>,
     /// Every event seen, by kind (before the pre-filter).
@@ -29,8 +29,8 @@ pub struct Pipeline {
     pub engine: Engine,
     pub store: Store,
     pub stats: Stats,
-    /// Disk is nearly full (or the DB too big): store only events that
-    /// explain a finding, so findings keep working as long as possible.
+    /// Disk is nearly full (or the DB near its cap): store evidence only for
+    /// findings at Review level and up.
     pub saving_space: bool,
 }
 
@@ -58,45 +58,42 @@ impl Pipeline {
             return Ok(Handled::default());
         }
         self.stats.kept += 1;
-        // Per-process byte deltas arrive every poll; keep them in memory for
-        // the correlator but only store the ones that explain a finding.
-        let skip_store = p.findings.is_empty()
-            && (matches!(p.event.kind, EventKind::NetBytes { .. })
-                || (self.saving_space
-                    && !matches!(
-                        p.event.kind,
-                        EventKind::SensorHealth { .. } | EventKind::InventoryChanged { .. }
-                    )));
-        if skip_store {
-            if self.saving_space && !matches!(p.event.kind, EventKind::NetBytes { .. }) {
-                self.stats.not_stored += 1;
-            }
-            return Ok(Handled {
-                findings: vec![],
-                attribution: p.event.attribution,
-            });
-        }
-        let event_id = self.store.insert_event(&p.event)?;
+        // Only flagged activity is written to disk: events behind a finding
+        // above "learning" level (in saving-space mode, Review and up), plus
+        // sensor-health changes, which show when Leakky was partly blind.
+        // Everything else is checked live and then forgotten.
+        let floor = if self.saving_space {
+            Severity::Medium
+        } else {
+            Severity::Low
+        };
+        let store_event = matches!(p.event.kind, EventKind::SensorHealth { .. })
+            || p.findings.iter().any(|f| f.severity >= floor);
         if let EventKind::InventoryChanged { item, change } = &p.event.kind {
             self.store.record_inventory(item, *change, p.event.ts)?;
         }
-        if let Some(a) = &p.event.attribution {
-            let risk = self.engine.scores.get(&a.actor.key(), p.event.ts);
-            self.store.upsert_actor(&a.actor, p.event.ts, risk)?;
-        }
-        if let EventKind::NetConnection {
-            remote,
-            remote_host,
-            ..
-        } = &p.event.kind
-        {
-            self.store
-                .upsert_endpoint(remote, remote_host.as_deref(), p.event.ts)?;
-        }
+        let event_id = if store_event {
+            let id = self.store.insert_event(&p.event)?;
+            if let EventKind::NetConnection {
+                remote,
+                remote_host,
+                ..
+            } = &p.event.kind
+            {
+                self.store
+                    .upsert_endpoint(remote, remote_host.as_deref(), p.event.ts)?;
+            }
+            Some(id)
+        } else {
+            if !matches!(p.event.kind, EventKind::NetBytes { .. }) {
+                self.stats.not_stored += 1;
+            }
+            None
+        };
         let mut out = vec![];
         for f in p.findings {
             *self.stats.findings.entry(f.severity).or_default() += 1;
-            let rec = self.store.record_finding(&f, Some(event_id))?;
+            let rec = self.store.record_finding(&f, event_id)?;
             let risk = self.engine.scores.get(&f.actor.key(), f.ts);
             self.store.upsert_actor(&f.actor, f.ts, risk)?;
             out.push((f, rec));

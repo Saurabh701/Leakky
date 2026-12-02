@@ -24,22 +24,38 @@ const MIGRATIONS: &[&str] = &[
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// How long records are kept: the more serious, the longer. Only flagged
+/// activity is stored at all (see the pipeline), so each event lives as long
+/// as the most serious finding that points to it.
 #[derive(Debug, Clone, Copy)]
 pub struct Retention {
-    pub events_ms: i64,
-    pub findings_ms: i64,
+    /// Learning notes ("info").
+    pub info_ms: i64,
+    /// FYI and Review ("low", "medium").
+    pub minor_ms: i64,
+    /// Check soon and Act now ("high", "critical").
+    pub major_ms: i64,
     pub alerts_ms: i64,
+    /// Sensor-health records (when Leakky was partly blind).
+    pub health_ms: i64,
 }
 
 impl Default for Retention {
     fn default() -> Self {
         Self {
-            events_ms: 7 * DAY_MS,
-            findings_ms: 90 * DAY_MS,
+            info_ms: 30 * DAY_MS,
+            minor_ms: 90 * DAY_MS,
+            major_ms: 365 * DAY_MS,
             alerts_ms: 365 * DAY_MS,
+            health_ms: 30 * DAY_MS,
         }
     }
 }
+
+/// Events no finding points to any more (their findings expired or were
+/// trimmed). Sensor-health records stand alone and are kept separately.
+const UNLINKED_EVENTS: &str =
+    "id NOT IN (SELECT event_id FROM finding_events) AND kind != 'sensor_health'";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertStatus {
@@ -116,6 +132,14 @@ pub struct AlertRow {
     pub first_ts: TsMs,
     pub last_ts: TsMs,
     pub count: i64,
+}
+
+/// What [`Store::enforce_budget`] removed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetStats {
+    pub unlinked_events: usize,
+    /// Findings removed, by level: learning, FYI, review, check soon, act now.
+    pub findings_by_level: [usize; 5],
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -199,7 +223,16 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        // A brand-new database gets incremental vacuum, so freed space can be
+        // handed back to the disk at any time without rewriting the file
+        // (must be set before the first table exists).
+        let fresh: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        if fresh == 0 {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Truncate the write-ahead log back to 4 MB after each checkpoint.
+        conn.pragma_update(None, "journal_size_limit", 4 * 1024 * 1024)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -536,15 +569,111 @@ impl Store {
             .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)
     }
 
+    /// Give the space freed by deletes back to the disk. Deleting rows only
+    /// marks pages free inside the file. With incremental vacuum (every DB
+    /// created by this version) that's cheap and needs no spare disk; an older
+    /// DB is converted with one full `VACUUM`, which goes through the WAL and
+    /// needs about one database-size of free disk.
+    pub fn compact(&self) -> Result<()> {
+        let mode: i64 = self
+            .conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+        if mode == 2 {
+            // Each step frees one page, so step until it's done.
+            let mut st = self.conn.prepare("PRAGMA incremental_vacuum")?;
+            let mut rows = st.query([])?;
+            while rows.next()?.is_some() {}
+        } else {
+            self.conn
+                .pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+            self.conn.execute_batch("VACUUM")?;
+        }
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// Whether freed space can be returned without a full rewrite.
+    pub fn incremental(&self) -> Result<bool> {
+        let mode: i64 = self
+            .conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+        Ok(mode == 2)
+    }
+
+    /// Bytes of database pages in use (not counting free pages).
+    pub fn used_bytes(&self) -> Result<u64> {
+        let q = |p: &str| -> Result<i64> {
+            Ok(self
+                .conn
+                .query_row(&format!("PRAGMA {p}"), [], |r| r.get(0))?)
+        };
+        Ok(((q("page_count")? - q("freelist_count")?) * q("page_size")?) as u64)
+    }
+
+    /// Keep the database under `target` bytes of content, removing the
+    /// least serious records first: events nothing points to, then findings
+    /// from the lowest importance up (oldest first within each), each with
+    /// its evidence. Act-now evidence is the last thing to go. Alerts, mutes,
+    /// history and baselines are never deleted for space. Frees the pages.
+    pub fn enforce_budget(&mut self, target: u64) -> Result<BudgetStats> {
+        let mut st = BudgetStats::default();
+        let unlinked = format!(
+            "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE {UNLINKED_EVENTS} ORDER BY id LIMIT 2000)"
+        );
+        while self.used_bytes()? > target {
+            let n = self.conn.execute(&unlinked, [])?;
+            if n == 0 {
+                break;
+            }
+            st.unlinked_events += n;
+        }
+        for rank in 0..5usize {
+            while self.used_bytes()? > target {
+                let n = self.conn.execute(
+                    "DELETE FROM findings WHERE id IN
+                       (SELECT id FROM findings WHERE sev_rank = ?1 ORDER BY id LIMIT 500)",
+                    [rank as i64],
+                )?;
+                if n == 0 {
+                    break;
+                }
+                st.findings_by_level[rank] += n;
+                // their evidence goes with them
+                loop {
+                    let e = self.conn.execute(&unlinked, [])?;
+                    st.unlinked_events += e;
+                    if e == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        // Also convert an older database even when nothing had to go, so
+        // later trims can hand space back without a full rewrite.
+        if st != BudgetStats::default() || !self.incremental()? {
+            self.compact()?;
+        }
+        Ok(st)
+    }
+
     /// Apply retention relative to `now`.
     pub fn prune(&self, now: TsMs, r: Retention) -> Result<PruneStats> {
+        let findings = self.conn.execute(
+            "DELETE FROM findings WHERE (sev_rank = 0 AND ts < ?1)
+               OR (sev_rank IN (1, 2) AND ts < ?2) OR (sev_rank >= 3 AND ts < ?3)",
+            params![now - r.info_ms, now - r.minor_ms, now - r.major_ms],
+        )?;
+        let events = self
+            .conn
+            .execute(&format!("DELETE FROM events WHERE {UNLINKED_EVENTS}"), [])?
+            + self.conn.execute(
+                "DELETE FROM events WHERE kind = 'sensor_health' AND ts < ?1",
+                [now - r.health_ms],
+            )?;
         Ok(PruneStats {
-            events: self
-                .conn
-                .execute("DELETE FROM events WHERE ts < ?1", [now - r.events_ms])?,
-            findings: self
-                .conn
-                .execute("DELETE FROM findings WHERE ts < ?1", [now - r.findings_ms])?,
+            events,
+            findings,
             alerts: self
                 .conn
                 .execute("DELETE FROM alerts WHERE last_ts < ?1", [now - r.alerts_ms])?,
@@ -858,12 +987,243 @@ mod tests {
         );
     }
 
+    fn big_event(i: i64) -> Event {
+        Event {
+            v: SCHEMA_VERSION,
+            ts: i,
+            source: Source::Replay,
+            process: ProcessRef {
+                pid: 1,
+                exe: Some("/bin/cat".repeat(20)),
+                ..Default::default()
+            },
+            kind: EventKind::FileOpen {
+                path: format!("/Users/dev/{i}/{}", "x".repeat(400)),
+                access: lk_schema::FileAccess::Read,
+            },
+            attribution: None,
+        }
+    }
+
+    fn file_bytes(db: &std::path::Path) -> u64 {
+        ["", "-wal"]
+            .iter()
+            .filter_map(|x| std::fs::metadata(format!("{}{x}", db.display())).ok())
+            .map(|m| m.len())
+            .sum()
+    }
+
+    #[test]
+    fn budget_keeps_the_file_small_and_evidence_first() {
+        let dir = std::env::temp_dir().join(format!("lk-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db");
+        let mut s = Store::open(&db).unwrap();
+        assert!(
+            s.incremental().unwrap(),
+            "new databases use incremental vacuum"
+        );
+        // one Act-now finding with evidence, ~2 MB of learning-level
+        // evidence, and ~2 MB of events nothing points to any more
+        let evidence = s.insert_event(&big_event(0)).unwrap();
+        s.record_finding(&finding("R", Severity::Critical, 1), Some(evidence))
+            .unwrap();
+        for i in 1..4000 {
+            let e = s.insert_event(&big_event(i)).unwrap();
+            s.record_finding(&finding("L", Severity::Info, i), Some(e))
+                .unwrap();
+        }
+        for i in 4000..8000 {
+            s.insert_event(&big_event(i)).unwrap();
+        }
+        assert!(s.used_bytes().unwrap() > 3 << 20);
+        let target = 1 << 20;
+        let st = s.enforce_budget(target).unwrap();
+        assert!(st.unlinked_events > 0, "{st:?}");
+        assert!(
+            st.findings_by_level[0] > 0,
+            "learning notes go next: {st:?}"
+        );
+        assert_eq!(st.findings_by_level[4], 0, "act-now kept: {st:?}");
+        assert!(s.used_bytes().unwrap() <= target);
+        assert!(
+            file_bytes(&db) <= target + (512 << 10),
+            "file shrank: {}",
+            file_bytes(&db)
+        );
+        // the evidence behind the alert survived
+        let kept: i64 = s
+            .conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE id = ?1",
+                [evidence],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1);
+        assert_eq!(s.alerts_since(0, 10).unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn older_databases_are_converted_once() {
+        let dir = std::env::temp_dir().join(format!("lk-conv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db");
+        {
+            // a database made before incremental vacuum
+            let c = Connection::open(&db).unwrap();
+            c.pragma_update(None, "journal_mode", "WAL").unwrap();
+            for sql in MIGRATIONS {
+                c.execute_batch(sql).unwrap();
+            }
+            c.pragma_update(None, "user_version", MIGRATIONS.len() as i64)
+                .unwrap();
+        }
+        let mut s = Store::open(&db).unwrap();
+        assert!(!s.incremental().unwrap());
+        // already under budget: still converted
+        s.enforce_budget(64 << 20).unwrap();
+        assert!(
+            s.incremental().unwrap(),
+            "converted even with nothing to trim"
+        );
+        for i in 0..3000 {
+            s.insert_event(&big_event(i)).unwrap();
+        }
+        s.enforce_budget(256 << 10).unwrap();
+        assert!(s.incremental().unwrap(), "converted on the first clean-up");
+        assert!(file_bytes(&db) < 1 << 20);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn serious_findings_are_kept_longest() {
+        let day = DAY_MS;
+        let mut s = Store::open_in_memory().unwrap();
+        for (i, sev) in [
+            Severity::Info,
+            Severity::Low,
+            Severity::Medium,
+            Severity::High,
+            Severity::Critical,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let e = s.insert_event(&big_event(i as i64)).unwrap();
+            let mut f = finding(&format!("R{i}"), sev, 0);
+            f.actor = Actor::AiAgent {
+                name: format!("a{i}"),
+            };
+            s.record_finding(&f, Some(e)).unwrap();
+        }
+        let left = |s: &Store| -> (i64, i64) {
+            (s.count("findings").unwrap(), s.count("events").unwrap())
+        };
+        assert_eq!(left(&s), (5, 5));
+        s.prune(
+            31 * day,
+            Retention {
+                alerts_ms: i64::MAX / 2,
+                ..Retention::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            left(&s),
+            (4, 4),
+            "learning note and its evidence gone after 30 days"
+        );
+        s.prune(
+            91 * day,
+            Retention {
+                alerts_ms: i64::MAX / 2,
+                ..Retention::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(left(&s), (2, 2), "FYI and Review gone after 90 days");
+        s.prune(
+            300 * day,
+            Retention {
+                alerts_ms: i64::MAX / 2,
+                ..Retention::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            left(&s),
+            (2, 2),
+            "Check soon and Act now still kept at 300 days"
+        );
+        s.prune(
+            366 * day,
+            Retention {
+                alerts_ms: i64::MAX / 2,
+                ..Retention::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(left(&s), (0, 0));
+    }
+
+    #[test]
+    fn compact_gives_space_back() {
+        let dir = std::env::temp_dir().join(format!("lk-compact-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db");
+        let s = Store::open(&db).unwrap();
+        let size = || {
+            ["", "-wal"]
+                .iter()
+                .filter_map(|x| std::fs::metadata(format!("{}{x}", db.display())).ok())
+                .map(|m| m.len())
+                .sum::<u64>()
+        };
+        for i in 0..5000 {
+            let e = Event {
+                v: SCHEMA_VERSION,
+                ts: i,
+                source: Source::Replay,
+                process: ProcessRef {
+                    pid: 1,
+                    exe: Some("/bin/cat".repeat(20)),
+                    ..Default::default()
+                },
+                kind: EventKind::FileOpen {
+                    path: format!("/Users/dev/{}", "x".repeat(200)),
+                    access: lk_schema::FileAccess::Read,
+                },
+                attribution: None,
+            };
+            s.insert_event(&e).unwrap();
+        }
+        s.compact().unwrap();
+        let full = size();
+        s.prune(10 * DAY_MS, Retention::default()).unwrap();
+        assert_eq!(s.count("events").unwrap(), 0);
+        let after_delete = size();
+        s.compact().unwrap();
+        let after_compact = size();
+        assert!(
+            after_delete >= full / 2,
+            "deleting alone doesn't shrink the file"
+        );
+        assert!(
+            after_compact * 4 < full,
+            "compact does: {full} -> {after_compact}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn prune_respects_retention() {
         let mut s = Store::open_in_memory().unwrap();
-        let old = s.insert_event(&event(0)).unwrap();
+        let evidence = s.insert_event(&event(0)).unwrap();
+        // an event nothing points to (e.g. its finding was trimmed)
         s.insert_event(&event(8 * DAY_MS)).unwrap();
-        s.record_finding(&finding("R", Severity::Low, 0), Some(old))
+        s.record_finding(&finding("R", Severity::Low, 0), Some(evidence))
             .unwrap();
         let st = s.prune(8 * DAY_MS, Retention::default()).unwrap();
         assert_eq!(
@@ -872,15 +1232,17 @@ mod tests {
                 events: 1,
                 findings: 0,
                 alerts: 0
-            }
+            },
+            "only the unlinked event goes"
         );
-        // link cascaded away, finding kept
+        // the FYI finding and its evidence stay well within 90 days
         assert_eq!(
             (
                 s.count("finding_events").unwrap(),
-                s.count("findings").unwrap()
+                s.count("findings").unwrap(),
+                s.count("events").unwrap()
             ),
-            (0, 1)
+            (1, 1, 1)
         );
     }
 

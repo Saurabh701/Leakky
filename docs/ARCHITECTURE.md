@@ -1,6 +1,6 @@
 # Leakky — Architecture & Design
 
-> Status: **Draft v0.1 (design + skeleton)** · Owner: you · Last updated: 2026-11-29
+> Status: **v0.1**
 
 Leakky is a local-only, always-on monitor for macOS that watches what developer
 tooling (IDEs, IDE extensions, AI coding agents like Claude Code / Codex, MCP servers,
@@ -267,10 +267,10 @@ SQLite in WAL mode at `/Library/Application Support/Leakky/leakky.db`
 
 | Table | Content | Retention |
 |---|---|---|
-| `events` | Normalized events that survived pre-filter | 7 days (configurable) |
+| `events` | Only events behind a finding above "info" (plus sensor-health changes); unflagged activity is checked live and never stored | as long as their most serious finding |
 | `actors` | Stable actor identities + first/last seen + metadata | forever |
 | `baselines` | Per-actor learned sets (JSON) | forever (versioned) |
-| `findings` | Detector outputs, FK → events | 90 days |
+| `findings` | Detector outputs, FK → events | info 30 d · low/medium 90 d · high/critical 365 d |
 | `alerts` | Grouped findings, status (open/ack/muted) | 1 year |
 | `endpoints` | Remote endpoint dictionary (ip, host, asn, first_seen) | forever |
 | `inventory` | Installed extensions / MCP servers snapshots | forever |
@@ -326,7 +326,7 @@ launchd (system domain)
           ▲ stdin/stdout JSON lines: Init, Nonce, Live ▶ / ◀ Ready, BindFailed, SetStatus
 ```
 
-- **Privilege separation (decided 2026-12-01).** The web server never runs as root. The
+- **Privilege separation.** The web server never runs as root. The
   daemon starts the same binary as `leakky dashboard` under the hidden, password-less
   `_leakky` account (created by install.sh), with supplementary groups dropped and an
   empty environment. The data dir is root:_leakky 0750. The DB and its -wal/-shm
@@ -336,7 +336,7 @@ launchd (system domain)
   pipe; the daemon re-validates it (status, ≤ 1000 ids, ≤ 3650 days, client label
   sanitised, 64 KB line cap), applies it and audits it. The daemon restarts a dashboard
   that dies, and names whoever holds the port when it can't bind (lsof needs root).
-- **Whose activity (decided 2026-12-01).** By default only the user logged in at the
+- **Whose activity.** By default only the user logged in at the
   screen (owner of /dev/console; follows fast user switching): their home for the
   persistence/inventory scans, their processes for events. System and root processes
   (uid < 501) are always watched. `--all-users` watches everyone. Snapshot entries for
@@ -361,6 +361,17 @@ launchd (system domain)
 - Event loss: gaps in eslogger's `global_seq_num` are counted. About 6 % is normal
   background (measured on macOS 26.5); much more than that is reported as degraded
   sensor health.
+- Storage budget (`run.rs`, `Store::enforce_budget`): database + WAL stay under 60 MB. Every
+  minute, above 45 MB records are removed least serious first (events nothing points to, then
+  findings from info up to critical, oldest first, each with its evidence) down to 40 MB; alerts, audit and baselines are never deleted for
+  space. New databases use `auto_vacuum = INCREMENTAL` (an older one is converted once with a
+  full `VACUUM`), so freed pages go back to the disk without a rewrite; `journal_size_limit`
+  keeps the WAL at 4 MB. Above 55 MB only events behind findings are stored until the next trim.
+- Daily clean-up (`cleanup.rs`): prune by retention (findings by severity as above; events
+  nothing points to; alerts 1 y), then `VACUUM` so freed pages return to the disk (deleting alone
+  never shrinks a SQLite file). Prefers 02:00–06:00 local, runs at the latest every 36 h and at
+  most hourly when storage is low; skips the shrink unless one database-size of disk is free;
+  the last run time survives restarts (`run-state.json`).
 - Bounded under attack: correlator windows (pruned every 1024 events, max 50 k), SEQ-004
   payloads (10 k), baselines (20 k actors, least recently seen evicted; 2 k features per
   set). Low disk (< 2 GB free) or a DB over 8 GB switches to storing only events behind

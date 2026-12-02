@@ -90,9 +90,9 @@ const BUILTIN_EXPLANATIONS: &[(&str, &str, &str, &str)] = &[
 
 /// "Often harmless when…" for the built-in detections.
 const BUILTIN_HARMLESS: &[(&str, &str)] = &[
-    ("LK-SEQ-001", "the AI assistant uploaded something because you asked it to (for example publishing your project)."),
-    ("LK-SEQ-002", "you asked the AI assistant to use that login key for something."),
-    ("LK-SEQ-003", "you asked the AI assistant to download and run a tool."),
+    ("LK-SEQ-001", "you asked a tool or AI assistant to upload something (for example publishing your project)."),
+    ("LK-SEQ-002", "you asked a tool or AI assistant to use that login key for something."),
+    ("LK-SEQ-003", "you asked a tool or AI assistant to download and run something."),
     ("LK-SEQ-004", "you installed the app that registered it."),
     ("LK-SEQ-005", "a browser or app read its own saved key at startup and then synced with its own servers (for example Chrome talking to Google)."),
     ("LK-SELF-002", "the Mac crashed, lost power, or you force-restarted it."),

@@ -78,7 +78,7 @@
         <h3>When flagged things happened</h3>
         <div class="legend" id="legend"></div>
       </div>
-      <p class="muted small">Each bar is a slice of the time range you picked at the top. Coloured parts are things Leakky noticed, by importance. The grey shape behind shows how busy the Mac was.</p>
+      <p class="muted small">Each bar is a slice of the time range you picked at the top. Coloured parts are things Leakky noticed, by importance. Leakky checks everything but only keeps what it flagged, so quiet activity doesn't appear here.</p>
       <div id="chart" class="chart"></div>
       <div id="tip" class="tip" hidden></div>
     </div>
@@ -90,11 +90,11 @@
   </details>
 
   <details class="block fold" id="raw-fold">
-    <summary><h2>Everything Leakky recorded</h2><span class="muted">for technical people: the full activity log</span></summary>
+    <summary><h2>Everything Leakky kept</h2><span class="muted">for technical people: each flagged action, in full detail</span></summary>
     <div class="filters">
       <label><span class="sr">Importance</span>
         <select id="f-sev">
-          <option value="">All activity</option>
+          <option value="">Everything kept</option>
           <option value="info">Anything flagged</option>
           <option value="low">FYI and up</option>
           <option value="medium">Review and up</option>

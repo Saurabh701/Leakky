@@ -255,7 +255,7 @@ impl Correlator {
     /// `scope` keys the sliding windows: one per actor *tree* (ARCHITECTURE
     /// §6.3), e.g. `app:com.google.Chrome#2025`. Keying by identity alone
     /// joined a Keychain read by one Chrome instance with another instance's
-    /// traffic (seen live 2026-11-30).
+    /// traffic.
     #[allow(clippy::too_many_arguments)]
     pub fn observe_scoped(
         &mut self,

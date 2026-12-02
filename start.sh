@@ -32,4 +32,5 @@ fi
 mkdir -p live
 echo "Starting Leakky…"
 sudo NO_COLOR=1 RUST_LOG="${RUST_LOG:-info,leakky=debug}" \
-  /usr/local/libexec/leakky/leakky run --rules "$DATA/rules" "$@" 2>&1 | tee live/run.log
+  /usr/local/libexec/leakky/leakky run --rules "$DATA/rules" "$@" 2>&1 \
+  | (trap '' INT; exec tee live/run.log)   # tee ignores Ctrl-C, so shutdown lines are logged

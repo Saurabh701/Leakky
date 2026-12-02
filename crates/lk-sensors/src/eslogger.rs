@@ -21,7 +21,7 @@ pub const ESLOGGER: &str = "/usr/bin/eslogger";
 /// All names verified against `eslogger --list-events` on macOS 26.5.
 /// `get_task_read` is opt-in (`include_task_read`): sysmond, the service
 /// behind Activity Monitor and `ps`, emits ~100/s of them whenever anything
-/// polls process info (91% of a live 30 s sample, 2026-11-30), and eslogger
+/// polls process info (91% of a measured 30 s sample), and eslogger
 /// pays to serialize each even though we drop them.
 /// `proc_check` (in the design's list) is left out: it fires for every
 /// `ps`/Activity Monitor refresh, no rule uses it, and eslogger pays to
@@ -277,7 +277,7 @@ impl Beat {
 /// Many dropped events, or more than 5% unreadable (over a meaningful
 /// sample), mean we're partly blind.
 ///
-/// Some gaps are normal: a live 30 s sample on macOS 26.5 (2026-11-30) had
+/// Some gaps are normal: a measured 30 s sample on macOS 26.5 had
 /// ~6% of sequence numbers missing, in a steady ~14 every 2 s while the
 /// system was calm (apparently messages eslogger itself doesn't print).
 /// Real drops under a flood are much larger, so flag only when at least 300

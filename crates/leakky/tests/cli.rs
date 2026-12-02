@@ -57,12 +57,24 @@ fn replay_fixture_finds_every_scenario() {
     ] {
         assert_eq!(hits(rule, actor), 1, "{rule} for {actor}");
     }
+    // Scenario I: the fake-job-interview repo. Every step of the chain is
+    // reported, ending in "read a secret, then uploaded it" (Act now).
+    let term = "app:com.googlecode.iterm2";
     for rule in [
-        "LK-PERSIST-001",
-        "LK-PERSIST-002",
-        "LK-PERSIST-003",
-        "LK-TCC-001",
+        "LK-EXEC-007",
+        "LK-FILE-003",
+        "LK-WALLET-001",
+        "LK-WALLET-002",
+        "LK-MSG-001",
+        "LK-COLLECT-001",
+        "LK-SEQ-001",
+        "LK-EXEC-009",
+        "LK-EXEC-010",
+        "LK-EXEC-008",
     ] {
+        assert_eq!(hits(rule, term), 1, "scenario I: {rule}");
+    }
+    for rule in ["LK-PERSIST-001", "LK-PERSIST-003", "LK-TCC-001"] {
         assert_eq!(
             findings.iter().filter(|f| f["rule_id"] == rule).count(),
             1,
@@ -80,9 +92,17 @@ fn replay_fixture_finds_every_scenario() {
     // Benign controls stay quiet: ssh reading its key, aws-cli, mds, zsh
     // reading .zshrc, Chrome's update clone opening the keychain, Claude Code
     // reading its own Keychain token (the last two were false positives live).
+    // Scenario C and scenario I each add one background launcher.
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f["rule_id"] == "LK-PERSIST-002")
+            .count(),
+        2
+    );
     assert_eq!(
         findings.len(),
-        18,
+        29,
         "unexpected extra findings: {findings:#?}"
     );
     // Secrets in argv never reach output.
@@ -110,8 +130,14 @@ fn replay_persists_to_db() {
         String::from_utf8_lossy(&out.stderr)
     );
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("18 active"), "{text}");
+    assert!(text.contains("28 active"), "{text}");
     assert!(db.exists());
+    // Only flagged activity is written: at most one stored event per finding
+    // at FYI level or above (29 of them), not every event the fixture has.
+    let store = lk_store::Store::open_readonly(&db).unwrap();
+    let events = store.count("events").unwrap();
+    assert!(events > 0 && events <= 29, "stored {events} events");
+    assert!(store.count("findings").unwrap() >= 29);
     std::fs::remove_dir_all(&dir).ok();
 }
 

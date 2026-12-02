@@ -513,7 +513,11 @@ impl ActorResolver {
                 ));
             }
         }
-        if let Some(app) = app_bundle_path(exe) {
+        // An ".app" inside a framework (Homebrew/python.org Python relaunches
+        // itself as `…/Python.framework/…/Resources/Python.app`) is a runtime's
+        // internal helper, not an app anyone installed: keep walking up the
+        // chain to whoever started it.
+        if let Some(app) = app_bundle_path(exe).filter(|a| !a.contains(".framework/")) {
             let main_exe = exe.starts_with(&format!("{app}/Contents/MacOS/"));
             let bundle_id = self
                 .bundle_ids
@@ -812,6 +816,42 @@ ides:
             Some(("ideavim".into(), None))
         );
         assert_eq!(parse_extension_dir(".obsolete"), None);
+    }
+
+    #[test]
+    fn python_framework_relaunch_is_credited_to_who_ran_it() {
+        let r = resolver();
+        let mut t = ProcessTable::new();
+        // Claude Code runs python3, which relaunches itself as Python.app
+        t.upsert(
+            &pref(
+                10,
+                1,
+                "/opt/homebrew/bin/node",
+                &["node", "/opt/homebrew/bin/claude"],
+            ),
+            0,
+        );
+        t.upsert(
+            &pref(
+                20,
+                10,
+                "/opt/homebrew/opt/python@3.14/bin/python3.14",
+                &["python3", "x.py"],
+            ),
+            0,
+        );
+        t.upsert(
+            &pref(20, 10, "/opt/homebrew/Cellar/python@3.14/3.14.0/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python", &["python3", "x.py"]),
+            0,
+        );
+        let a = r.resolve(&t, 20).unwrap();
+        assert_eq!(a.actor.key(), "agent:claude-code", "{:?}", a.chain);
+        // a real app's helper still belongs to the app
+        assert_eq!(
+            app_bundle_path("/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"),
+            Some("/Applications/Google Chrome.app")
+        );
     }
 
     #[test]

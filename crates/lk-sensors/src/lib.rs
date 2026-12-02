@@ -87,8 +87,8 @@ pub fn is_root() -> bool {
 /// Done here, not with `Command::uid/gid`: std clears the group list with
 /// `setgroups(0, NULL)` before `setuid`, and on macOS the effective gid is
 /// the first entry of that list, which the kernel then sets to 0. The child
-/// ended up in group *wheel* (seen live 2026-12-01: the dashboard couldn't
-/// read its `_leakky`-group DB). So: one explicit group, then gid, then
+/// ends up in group *wheel* (and the dashboard can't read its `_leakky`-group
+/// DB). So: one explicit group, then gid, then
 /// uid, then verify there's no way back.
 #[allow(unsafe_code)]
 pub fn drop_privileges(uid: u32, gid: u32) -> std::io::Result<()> {
@@ -152,8 +152,8 @@ pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Read a small file, unless it's an iCloud placeholder ("dataless": the
 /// content was evicted to iCloud). Reading one makes macOS download it, and
-/// that can block forever (seen live: a `.mcp.json` under ~/Documents hung
-/// the inventory scan). We'd also rather not trigger downloads as root.
+/// that can block forever (e.g. a `.mcp.json` under an iCloud-synced
+/// ~/Documents hangs the scan). We'd also rather not trigger downloads as root.
 ///
 /// Also refuses files over [`MAX_READ`]: the daemon reads these as root, and
 /// a watched program could write a multi-GB `~/.claude.json` to make it run

@@ -525,6 +525,16 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                 for (f, rec) in h.findings {
                     let detail = redact_str(&f.detail);
                     let chain = chain.join(" ← ");
+                    // The notifier sees every finding (it logs muted and
+                    // repeat skips itself). Who's at the screen is read now,
+                    // not from the 10 s tick: after a fast user switch, a
+                    // stale uid would show the alert to the previous user.
+                    let at_screen = lk_sensors::console_uid();
+                    if let Some(n) = notifier.on_finding(&f, &rec, &titles, now_ms(), at_screen.is_some()) {
+                        if let Some(uid) = at_screen {
+                            crate::notify::send(n, uid);
+                        }
+                    }
                     if rec.muted {
                         tracing::debug!(rule = %f.rule_id, actor = %f.actor.key(), "muted finding");
                         continue;
@@ -533,11 +543,6 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                         NotifyPolicy::Immediate => tracing::warn!(severity = ?f.severity, rule = %f.rule_id, actor = %f.actor.key(), %chain, "{}: {detail}", f.title),
                         NotifyPolicy::HourlyDigest => tracing::info!(severity = ?f.severity, rule = %f.rule_id, actor = %f.actor.key(), %chain, "{}: {detail}", f.title),
                         NotifyPolicy::UiOnly => tracing::debug!(severity = ?f.severity, rule = %f.rule_id, actor = %f.actor.key(), "{}: {detail}", f.title),
-                    }
-                    if let Some(n) = notifier.on_finding(&f, &rec, &titles, now_ms(), console.is_some()) {
-                        if let Some(uid) = console {
-                            crate::notify::send(n, uid);
-                        }
                     }
                 }
             }
@@ -604,7 +609,8 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
             }
             _ = health_tick.tick() => {
                 let now = now_ms();
-                if let (Some(n), Some(uid)) = (notifier.flush(now, console.is_some()), console) {
+                let at_screen = lk_sensors::console_uid();
+                if let (Some(n), Some(uid)) = (notifier.flush(now, at_screen.is_some()), at_screen) {
                     crate::notify::send(n, uid);
                 }
                 let c = lk_sensors::console_uid();

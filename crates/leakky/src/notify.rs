@@ -97,7 +97,13 @@ impl Notifier {
     }
 
     fn room(&mut self, now: TsMs) -> bool {
-        while self.sent.front().is_some_and(|t| now - t >= WINDOW_MS) {
+        // An entry "from the future" means the clock went back (NTP, manual
+        // change): treat it as expired rather than staying rate-limited.
+        while self
+            .sent
+            .front()
+            .is_some_and(|t| now - t >= WINDOW_MS || now < *t)
+        {
             self.sent.pop_front();
         }
         self.sent.len() < MAX_PER_WINDOW
@@ -115,6 +121,7 @@ impl Notifier {
     ) -> Option<Note> {
         let min = self.min?;
         if f.severity < min {
+            tracing::debug!(rule = %f.rule_id, severity = ?f.severity, "no desktop notification: below the --notify level");
             return None;
         }
         let skip = if rec.muted {
@@ -125,7 +132,7 @@ impl Notifier {
             None
         };
         if let Some(why) = skip {
-            tracing::debug!(rule = %f.rule_id, actor = %f.actor.key(), "no desktop notification: {why}");
+            tracing::info!(rule = %f.rule_id, actor = %f.actor.key(), "no desktop notification: {why}");
             return None;
         }
         if !at_screen || !self.room(now) {
@@ -305,6 +312,28 @@ mod tests {
         let s = n.flush(WINDOW_MS + 1, true).unwrap();
         assert_eq!(s.subtitle, "3 more serious alerts need a look");
         assert!(n.flush(WINDOW_MS + 2, true).is_none(), "summary shown once");
+    }
+
+    #[test]
+    fn a_backwards_clock_does_not_freeze_the_limit() {
+        let mut n = Notifier::new(Some(Severity::Critical));
+        let e = explain();
+        let t0 = 10 * WINDOW_MS;
+        for i in 0..3 {
+            assert!(n
+                .on_finding(&f(Severity::Critical), &rec(true, false), &e, t0 + i, true)
+                .is_some());
+        }
+        // the clock jumps back an hour: still allowed to notify
+        assert!(n
+            .on_finding(
+                &f(Severity::Critical),
+                &rec(true, false),
+                &e,
+                t0 - 6 * WINDOW_MS,
+                true
+            )
+            .is_some());
     }
 
     #[test]

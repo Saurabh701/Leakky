@@ -14,7 +14,7 @@ pub mod score;
 use attribution::{subject_pid, ActorResolver, ProcessTable};
 use baseline::{endpoint_key, Baselines, Feature};
 use correlator::{Correlator, CorrelatorConfig};
-use lk_schema::{Event, EventKind, Finding, TsMs};
+use lk_schema::{Actor, Event, EventKind, Finding, TsMs};
 use rules::{fallback_actor, MatchInput, RuleSet};
 use score::RiskScores;
 
@@ -41,7 +41,38 @@ pub const KIND_NAMES: &[&str] = &[
     "screen_sharing",
     "inventory_changed",
     "sensor_health",
+    "hostname_seen",
 ];
+
+/// Web browsers, by Apple developer ID or bundle id.
+pub fn is_browser(a: &Actor) -> bool {
+    const TEAMS: &[&str] = &[
+        "EQHXZ8M8AV", // Google
+        "KL8N8XSYF4", // Brave
+        "UBF8T346G9", // Microsoft
+        "43AQ936H96", // Mozilla
+        "S6N382Y83G", // The Browser Company
+        "4XF3XNRN6Y", // Vivaldi
+        "A2P9LX4JPN", // Opera
+    ];
+    const BUNDLES: &[&str] = &[
+        "com.apple.Safari",
+        "com.google.Chrome",
+        "com.brave.Browser",
+        "com.microsoft.edgemac",
+        "org.mozilla.firefox",
+        "company.thebrowser.Browser",
+        "com.vivaldi.Vivaldi",
+        "com.operasoftware.Opera",
+    ];
+    match a {
+        Actor::App { bundle_id, team_id } => {
+            team_id.as_deref().is_some_and(|t| TEAMS.contains(&t))
+                || BUNDLES.iter().any(|b| bundle_id.starts_with(b))
+        }
+        _ => false,
+    }
+}
 
 /// Kinds that are always kept even when no rule names them: the process
 /// tree, network (baselines + correlator) and state changes.
@@ -84,6 +115,7 @@ pub fn kind_name(k: &EventKind) -> &'static str {
         EventKind::ScreenSharing { .. } => "screen_sharing",
         EventKind::InventoryChanged { .. } => "inventory_changed",
         EventKind::SensorHealth { .. } => "sensor_health",
+        EventKind::HostnameSeen { .. } => "hostname_seen",
     }
 }
 
@@ -176,6 +208,7 @@ pub fn describe(ev: &Event) -> String {
         EventKind::InventoryChanged { item, change } => {
             format!("{change:?} {} {} {}", item.item_type, item.host, item.id)
         }
+        EventKind::HostnameSeen { ip, host, via } => format!("{ip} is {host} (from {via})"),
         EventKind::SensorHealth {
             sensor,
             status,
@@ -381,15 +414,20 @@ impl Engine {
         let key = actor.key();
         self.baselines.touch(&actor, ev.ts);
 
+        // New-destination learning: keyed by address block (so the stored
+        // baseline isn't a list of sites), shown by name. Web browsers are
+        // skipped: visiting new sites is what they do, and those notes would
+        // add up to a browsing history.
         let remote_feature = match &ev.kind {
             EventKind::NetConnection {
                 remote,
                 remote_host,
                 ..
-            } => Some(Feature::Remote(endpoint_key(
-                remote,
-                remote_host.as_deref(),
-            ))),
+            } if !is_browser(&actor) => {
+                let key = endpoint_key(remote, None);
+                let shown = remote_host.clone().unwrap_or_else(|| key.clone());
+                Some(Feature::Remote(key, shown))
+            }
             _ => None,
         };
         let remote_is_new = remote_feature
@@ -483,6 +521,81 @@ mod tests {
         .unwrap();
         let resolver = ActorResolver::new(&ActorsConfig::default()).unwrap();
         Engine::new(EngineConfig::default(), rules, resolver)
+    }
+
+    fn conn(pid: i32, exe: &str, team: Option<&str>, remote: &str, host: Option<&str>) -> Event {
+        Event {
+            v: SCHEMA_VERSION,
+            ts: 1,
+            source: Source::Replay,
+            process: ProcessRef {
+                pid,
+                exe: Some(exe.into()),
+                team_id: team.map(Into::into),
+                ..Default::default()
+            },
+            kind: EventKind::NetConnection {
+                proto: lk_schema::NetProto::Tcp,
+                local: None,
+                remote: remote.into(),
+                remote_host: host.map(Into::into),
+                state: None,
+            },
+            attribution: None,
+        }
+    }
+
+    #[test]
+    fn destinations_shown_by_name_learned_by_block_browsers_skipped() {
+        let mut e = engine();
+        let notes = |p: &Processed| {
+            p.findings
+                .iter()
+                .filter(|f| f.rule_id == "LK-BASE-001")
+                .map(|f| f.detail.clone())
+                .collect::<Vec<_>>()
+        };
+        // a CLI tool: the note names the site
+        let p = e.process(conn(
+            7,
+            "/usr/bin/curl",
+            None,
+            "93.184.216.34:443",
+            Some("example.com"),
+        ));
+        assert_eq!(
+            notes(&p),
+            ["first connection to example.com (still learning what's normal)"]
+        );
+        // same address block under another name: not "new" again (learned by block)
+        let p = e.process(conn(
+            7,
+            "/usr/bin/curl",
+            None,
+            "93.184.216.99:443",
+            Some("example.org"),
+        ));
+        assert!(notes(&p).is_empty());
+        // without a name the block is shown
+        let p = e.process(conn(7, "/usr/bin/curl", None, "203.0.113.5:443", None));
+        assert_eq!(
+            notes(&p),
+            ["first connection to 203.0.113.0/24 (still learning what's normal)"]
+        );
+        // a browser visiting a new site: no note at all
+        let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+        let p = e.process(conn(
+            9,
+            chrome,
+            Some("EQHXZ8M8AV"),
+            "198.51.100.7:443",
+            Some("news.example"),
+        ));
+        assert!(
+            notes(&p).is_empty(),
+            "browsers aren't learned: {:?}",
+            p.findings
+        );
     }
 
     fn open(exe: &str, path: &str) -> Event {

@@ -38,7 +38,10 @@ pub struct ActorBaseline {
 
 #[derive(Debug, Clone)]
 pub enum Feature {
-    Remote(String),
+    /// (baseline key, what to show): learned by address block, shown by
+    /// website name when known, so the baseline never becomes a list of the
+    /// sites a program visited.
+    Remote(String, String),
     Child(String),
     PathClass(String),
 }
@@ -46,7 +49,7 @@ pub enum Feature {
 impl Feature {
     fn label(&self) -> (&'static str, &'static str, &str) {
         match self {
-            Feature::Remote(r) => ("LK-BASE-001", "New network endpoint for actor", r),
+            Feature::Remote(_, shown) => ("LK-BASE-001", "New network endpoint for actor", shown),
             Feature::Child(c) => ("LK-BASE-003", "New child process for actor", c),
             Feature::PathClass(p) => ("LK-BASE-004", "New sensitive path class for actor", p),
         }
@@ -162,7 +165,7 @@ impl Baselines {
             return true;
         };
         match f {
-            Feature::Remote(r) => !b.remotes.contains(r),
+            Feature::Remote(r, _) => !b.remotes.contains(r),
             Feature::Child(c) => !b.children.contains(c),
             Feature::PathClass(p) => !b.path_classes.contains(p),
         }
@@ -185,12 +188,12 @@ impl Baselines {
         let after_update = b.after_update;
         // At the limit the feature is still reported, just not remembered.
         let set = match &f {
-            Feature::Remote(_) => &mut b.remotes,
+            Feature::Remote(..) => &mut b.remotes,
             Feature::Child(_) => &mut b.children,
             Feature::PathClass(_) => &mut b.path_classes,
         };
         if set.len() < MAX_FEATURES {
-            let (Feature::Remote(v) | Feature::Child(v) | Feature::PathClass(v)) = &f;
+            let (Feature::Remote(v, _) | Feature::Child(v) | Feature::PathClass(v)) = &f;
             set.insert(v.clone());
         }
         let (id, title, what) = f.label();
@@ -214,7 +217,7 @@ impl Baselines {
                 "{} {what}{}",
                 f_kind(&f),
                 if learning && !after_update {
-                    " (learning)"
+                    " (still learning what's normal)"
                 } else {
                     ""
                 }
@@ -228,9 +231,9 @@ impl Baselines {
 
 fn f_kind(f: &Feature) -> &'static str {
     match f {
-        Feature::Remote(_) => "endpoint",
-        Feature::Child(_) => "child",
-        Feature::PathClass(_) => "path class",
+        Feature::Remote(..) => "first connection to",
+        Feature::Child(_) => "first time it started",
+        Feature::PathClass(_) => "first time it touched a file covered by",
     }
 }
 
@@ -250,7 +253,7 @@ mod tests {
             .observe(
                 &agent(),
                 Confidence::High,
-                Feature::Remote("x.com".into()),
+                Feature::Remote("x.com".into(), "x.com".into()),
                 10,
             )
             .unwrap();
@@ -259,7 +262,7 @@ mod tests {
             .observe(
                 &agent(),
                 Confidence::High,
-                Feature::Remote("x.com".into()),
+                Feature::Remote("x.com".into(), "x.com".into()),
                 20
             )
             .is_none());
@@ -267,7 +270,7 @@ mod tests {
             .observe(
                 &agent(),
                 Confidence::High,
-                Feature::Remote("y.com".into()),
+                Feature::Remote("y.com".into(), "y.com".into()),
                 2000,
             )
             .unwrap();
@@ -286,7 +289,7 @@ mod tests {
         b.observe(
             &ext("1.0"),
             Confidence::High,
-            Feature::Remote("api.p.dev".into()),
+            Feature::Remote("api.p.dev".into(), "api.p.dev".into()),
             1,
         );
         b.touch(&ext("1.1"), 5000);
@@ -294,7 +297,7 @@ mod tests {
             .observe(
                 &ext("1.1"),
                 Confidence::High,
-                Feature::Remote("api.p.dev".into()),
+                Feature::Remote("api.p.dev".into(), "api.p.dev".into()),
                 5001
             )
             .is_none());
@@ -302,7 +305,7 @@ mod tests {
             .observe(
                 &ext("1.1"),
                 Confidence::High,
-                Feature::Remote("evil.example".into()),
+                Feature::Remote("evil.example".into(), "evil.example".into()),
                 5002,
             )
             .unwrap();
@@ -334,7 +337,7 @@ mod tests {
             b.observe(
                 &a,
                 Confidence::High,
-                Feature::Remote(format!("10.0.{i}.0/24")),
+                Feature::Remote(format!("10.0.{i}.0/24"), String::new()),
                 1,
             );
         }

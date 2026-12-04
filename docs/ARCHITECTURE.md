@@ -155,6 +155,16 @@ shell rc files (`~/.zshrc`, `~/.zprofile`, `~/.bash_profile`), `~/.ssh/authorize
 `~/.ssh/config`, `~/.gitconfig` (hooks/credential helpers), `~/.npmrc`, user & system
 `TCC.db` (read-only snapshot diff; needs FDA).
 
+### 4.3b `names` — website names for addresses (local, passive)
+
+Leakky makes no network requests, so it can't do reverse DNS. `tcpdump -n -i pktap,all` (all
+interfaces, incl. VPN tunnels) reads only (1) DNS answers (`udp src port 53`, `-vv` for the
+question name) and (2) the SNI of TLS ClientHellos to port 443 (BPF-filtered to handshake
+records). Results are `HostnameSeen` events that fill an in-memory IP → name cache (20 k entries,
+6 h TTL; a TLS name beats a DNS answer), used to set `remote_host` on `NetConnection` events.
+Never stored on their own. Baselines stay keyed by IP block (not names), and web browsers are
+excluded from new-endpoint learning, so no browsing history accumulates in the database.
+
 ### 4.4 `inventory` — what's installed
 
 Every 10 min + on change: enumerate IDE extensions (`~/.vscode/extensions`,

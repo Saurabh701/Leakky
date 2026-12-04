@@ -46,6 +46,11 @@ struct Trigger {
     conn: Option<Event>,
     bytes_out: u64,
     new_endpoint: Option<String>,
+    /// The process that connected to the new endpoint, and what *it* sent.
+    /// SEQ-001 counts only these bytes: the whole tree's would include
+    /// unrelated traffic (an AI agent's own API calls), overstating the leak.
+    endpoint_pid: Option<i32>,
+    endpoint_bytes: u64,
     any_connection: Option<String>,
     fired: Vec<&'static str>,
 }
@@ -59,6 +64,8 @@ impl Trigger {
             conn: None,
             bytes_out: 0,
             new_endpoint: None,
+            endpoint_pid: None,
+            endpoint_bytes: 0,
             any_connection: None,
             fired: vec![],
         }
@@ -382,6 +389,7 @@ impl Correlator {
                     t.any_connection.get_or_insert(dest.clone());
                     if remote_is_new == Some(true) && t.new_endpoint.is_none() {
                         t.new_endpoint = Some(dest.clone());
+                        t.endpoint_pid = Some(ev.process.pid);
                         t.conn = Some(snap()); // the new endpoint is the interesting one
                     }
                     if t.conn.is_none() {
@@ -395,6 +403,9 @@ impl Correlator {
                     .flatten()
                 {
                     t.bytes_out += bytes_out;
+                    if t.endpoint_pid == Some(ev.process.pid) {
+                        t.endpoint_bytes += bytes_out;
+                    }
                 }
             }
             _ => {}
@@ -405,7 +416,7 @@ impl Correlator {
             if let (false, Some(dest), true) = (
                 t.fired.contains(&"LK-SEQ-001"),
                 &t.new_endpoint,
-                t.bytes_out >= thr,
+                t.endpoint_bytes >= thr,
             ) {
                 t.fired.push("LK-SEQ-001");
                 out.push(finding(
@@ -418,7 +429,7 @@ impl Correlator {
                     format!(
                         "{} → {} bytes out to new endpoint {dest} within {} ms",
                         t.what,
-                        t.bytes_out,
+                        t.endpoint_bytes,
                         ev.ts - t.ts
                     ),
                     steps(vec![Some(t.ev.clone()), t.conn.clone(), Some(snap())]),
@@ -555,6 +566,74 @@ mod tests {
             );
         }
         assert!(!c.state.contains_key("agent:a#1"), "expired");
+    }
+
+    #[test]
+    fn seq001_counts_only_the_uploading_process() {
+        let a = Actor::AiAgent { name: "a".into() };
+        let mut c = Correlator::default();
+        let at = |ts, pid, kind| {
+            let mut e = ev(ts, kind);
+            e.process.pid = pid;
+            e
+        };
+        let open = at(
+            0,
+            10,
+            EventKind::FileOpen {
+                path: "/Users/x/.ssh/id_rsa".into(),
+                access: FileAccess::Read,
+            },
+        );
+        c.observe(&open, &a, Confidence::High, &[cred(0)], None, &[], None);
+        // curl (pid 20) connects to a new server
+        let conn = at(
+            1000,
+            20,
+            EventKind::NetConnection {
+                proto: NetProto::Tcp,
+                local: None,
+                remote: "203.0.113.5:443".into(),
+                remote_host: Some("new.example".into()),
+                state: None,
+            },
+        );
+        c.observe(&conn, &a, Confidence::High, &[], None, &[], Some(true));
+        // the agent itself (pid 10) sends 3 MB of its own API traffic: not the leak
+        let agent_bytes = at(
+            1500,
+            10,
+            EventKind::NetBytes {
+                bytes_in: 0,
+                bytes_out: 3_000_000,
+                interval_ms: 2000,
+            },
+        );
+        assert!(c
+            .observe(&agent_bytes, &a, Confidence::High, &[], None, &[], None)
+            .iter()
+            .all(|f| f.rule_id != "LK-SEQ-001"));
+        // curl sends 16 KB: that's the leak, and the alert says 16 KB
+        let curl_bytes = at(
+            2000,
+            20,
+            EventKind::NetBytes {
+                bytes_in: 0,
+                bytes_out: 16_384,
+                interval_ms: 2000,
+            },
+        );
+        let out = c.observe(&curl_bytes, &a, Confidence::High, &[], None, &[], None);
+        let f = out
+            .iter()
+            .find(|f| f.rule_id == "LK-SEQ-001")
+            .expect("fires on curl's bytes");
+        assert!(
+            f.detail
+                .contains("16384 bytes out to new endpoint new.example"),
+            "{}",
+            f.detail
+        );
     }
 
     #[test]

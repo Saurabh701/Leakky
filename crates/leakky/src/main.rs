@@ -7,6 +7,7 @@ mod config;
 mod dashboard;
 mod doctor;
 mod health;
+mod hostnames;
 mod notify;
 mod pipeline;
 mod replay;

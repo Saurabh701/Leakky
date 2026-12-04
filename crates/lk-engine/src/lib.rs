@@ -14,7 +14,7 @@ pub mod score;
 use attribution::{subject_pid, ActorResolver, ProcessTable};
 use baseline::{endpoint_key, Baselines, Feature};
 use correlator::{Correlator, CorrelatorConfig};
-use lk_schema::{Event, EventKind, Finding, TsMs};
+use lk_schema::{Actor, Event, EventKind, Finding, TsMs};
 use rules::{fallback_actor, MatchInput, RuleSet};
 use score::RiskScores;
 
@@ -41,7 +41,40 @@ pub const KIND_NAMES: &[&str] = &[
     "screen_sharing",
     "inventory_changed",
     "sensor_health",
+    "hostname_seen",
 ];
+
+/// Web browsers: a browser's bundle id *and* the developer that signed it.
+/// A bundle id alone is just a line in Info.plist that any app can copy, and
+/// a developer ID alone covers all of that vendor's apps (VS Code, Office,
+/// Drive...), so both must match. Safari has no developer ID; it must be an
+/// Apple platform binary.
+pub fn is_browser(a: &Actor, platform_binary: bool) -> bool {
+    const BROWSERS: &[(&str, Option<&str>)] = &[
+        ("com.apple.Safari", None),
+        ("com.google.Chrome", Some("EQHXZ8M8AV")),
+        ("com.brave.Browser", Some("KL8N8XSYF4")),
+        ("com.microsoft.edgemac", Some("UBF8T346G9")),
+        ("org.mozilla.firefox", Some("43AQ936H96")),
+        ("company.thebrowser.Browser", Some("S6N382Y83G")),
+        ("com.vivaldi.Vivaldi", Some("4XF3XNRN6Y")),
+        ("com.operasoftware.Opera", Some("A2P9LX4JPN")),
+    ];
+    let Actor::App { bundle_id, team_id } = a else {
+        return false;
+    };
+    BROWSERS.iter().any(|(b, team)| {
+        let id_ok = bundle_id == b
+            || bundle_id
+                .strip_prefix(b)
+                .is_some_and(|rest| rest.starts_with('.'));
+        id_ok
+            && match team {
+                Some(t) => team_id.as_deref() == Some(t),
+                None => team_id.is_none() && platform_binary,
+            }
+    })
+}
 
 /// Kinds that are always kept even when no rule names them: the process
 /// tree, network (baselines + correlator) and state changes.
@@ -84,6 +117,7 @@ pub fn kind_name(k: &EventKind) -> &'static str {
         EventKind::ScreenSharing { .. } => "screen_sharing",
         EventKind::InventoryChanged { .. } => "inventory_changed",
         EventKind::SensorHealth { .. } => "sensor_health",
+        EventKind::HostnameSeen { .. } => "hostname_seen",
     }
 }
 
@@ -176,6 +210,7 @@ pub fn describe(ev: &Event) -> String {
         EventKind::InventoryChanged { item, change } => {
             format!("{change:?} {} {} {}", item.item_type, item.host, item.id)
         }
+        EventKind::HostnameSeen { ip, host, via } => format!("{ip} is {host} (from {via})"),
         EventKind::SensorHealth {
             sensor,
             status,
@@ -381,15 +416,29 @@ impl Engine {
         let key = actor.key();
         self.baselines.touch(&actor, ev.ts);
 
+        // New-destination learning: keyed by address block (so the stored
+        // baseline isn't a list of sites), shown by name. Web browsers are
+        // learned too, so a new destination still counts for the multi-step
+        // detections (LK-SEQ-001/003), but get no "first connection" note:
+        // visiting new sites is what they do, and those notes would add up
+        // to a browsing history.
+        let browser = is_browser(
+            &actor,
+            self.table
+                .get(owner_pid)
+                .and_then(|p| p.is_platform_binary)
+                .unwrap_or(false),
+        );
         let remote_feature = match &ev.kind {
             EventKind::NetConnection {
                 remote,
                 remote_host,
                 ..
-            } => Some(Feature::Remote(endpoint_key(
-                remote,
-                remote_host.as_deref(),
-            ))),
+            } => {
+                let key = endpoint_key(remote);
+                let shown = remote_host.clone().unwrap_or_else(|| key.clone());
+                Some(Feature::Remote(key, shown))
+            }
             _ => None,
         };
         let remote_is_new = remote_feature
@@ -425,10 +474,12 @@ impl Engine {
         }
         let mut extra = vec![];
         for f in features {
-            let path_class = matches!(f, Feature::PathClass(_));
+            // Learn quietly: a rule already reported the sensitive read, and
+            // a browser's new sites aren't worth a note.
+            let quiet =
+                matches!(f, Feature::PathClass(_)) || (browser && matches!(f, Feature::Remote(..)));
             if let Some(n) = self.baselines.observe(&actor, confidence, f, ev.ts) {
-                // A rule already reported the sensitive read; just learn it.
-                if !path_class {
+                if !quiet {
                     extra.push(n);
                 }
             }
@@ -483,6 +534,147 @@ mod tests {
         .unwrap();
         let resolver = ActorResolver::new(&ActorsConfig::default()).unwrap();
         Engine::new(EngineConfig::default(), rules, resolver)
+    }
+
+    fn conn(pid: i32, exe: &str, team: Option<&str>, remote: &str, host: Option<&str>) -> Event {
+        Event {
+            v: SCHEMA_VERSION,
+            ts: 1,
+            source: Source::Replay,
+            process: ProcessRef {
+                pid,
+                exe: Some(exe.into()),
+                team_id: team.map(Into::into),
+                ..Default::default()
+            },
+            kind: EventKind::NetConnection {
+                proto: lk_schema::NetProto::Tcp,
+                local: None,
+                remote: remote.into(),
+                remote_host: host.map(Into::into),
+                state: None,
+            },
+            attribution: None,
+        }
+    }
+
+    #[test]
+    fn destinations_shown_by_name_learned_by_block_browsers_skipped() {
+        let mut e = engine();
+        let notes = |p: &Processed| {
+            p.findings
+                .iter()
+                .filter(|f| f.rule_id == "LK-BASE-001")
+                .map(|f| f.detail.clone())
+                .collect::<Vec<_>>()
+        };
+        // a CLI tool: the note names the site
+        let p = e.process(conn(
+            7,
+            "/usr/bin/curl",
+            None,
+            "93.184.216.34:443",
+            Some("example.com"),
+        ));
+        assert_eq!(
+            notes(&p),
+            ["first connection to example.com (still learning what's normal)"]
+        );
+        // same address block under another name: not "new" again (learned by block)
+        let p = e.process(conn(
+            7,
+            "/usr/bin/curl",
+            None,
+            "93.184.216.99:443",
+            Some("example.org"),
+        ));
+        assert!(notes(&p).is_empty());
+        // without a name the block is shown
+        let p = e.process(conn(7, "/usr/bin/curl", None, "203.0.113.5:443", None));
+        assert_eq!(
+            notes(&p),
+            ["first connection to 203.0.113.0/24 (still learning what's normal)"]
+        );
+        // a browser visiting a new site: no note, but the block is still
+        // learned so "new destination" keeps working for LK-SEQ-001/003
+        let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+        let mut ev = conn(
+            9,
+            chrome,
+            Some("EQHXZ8M8AV"),
+            "198.51.100.7:443",
+            Some("news.example"),
+        );
+        ev.process.signing_id = Some("com.google.Chrome".into());
+        let p = e.process(ev);
+        assert!(
+            notes(&p).is_empty(),
+            "no notes for browsers: {:?}",
+            p.findings
+        );
+        let browser_key = Actor::App {
+            bundle_id: "com.google.Chrome".into(),
+            team_id: Some("EQHXZ8M8AV".into()),
+        }
+        .key();
+        assert!(
+            !e.baselines.is_new(
+                &browser_key,
+                &Feature::Remote("198.51.100.0/24".into(), String::new())
+            ),
+            "browser destinations are still learned"
+        );
+        // VS Code is signed by the same vendor as Edge but is not a browser
+        let code = "/Applications/Visual Studio Code.app/Contents/MacOS/Electron";
+        let mut ev = conn(
+            11,
+            code,
+            Some("UBF8T346G9"),
+            "198.51.100.7:443",
+            Some("marketplace.example"),
+        );
+        ev.process.signing_id = Some("com.microsoft.VSCode".into());
+        assert_eq!(
+            notes(&e.process(ev)),
+            ["first connection to marketplace.example (still learning what's normal)"]
+        );
+    }
+
+    #[test]
+    fn browsers_need_matching_bundle_and_signer() {
+        let app = |b: &str, t: Option<&str>| Actor::App {
+            bundle_id: b.into(),
+            team_id: t.map(Into::into),
+        };
+        assert!(is_browser(
+            &app("com.google.Chrome", Some("EQHXZ8M8AV")),
+            false
+        ));
+        assert!(is_browser(
+            &app("com.google.Chrome.helper", Some("EQHXZ8M8AV")),
+            false
+        ));
+        assert!(is_browser(&app("com.apple.Safari", None), true));
+        // copied bundle id, wrong or no signer
+        assert!(!is_browser(
+            &app("com.google.Chrome", Some("ABCDE12345")),
+            false
+        ));
+        assert!(!is_browser(&app("com.apple.Safari", None), false));
+        // same vendor, not a browser
+        assert!(!is_browser(
+            &app("com.microsoft.VSCode", Some("UBF8T346G9")),
+            false
+        ));
+        assert!(!is_browser(
+            &app("com.google.drivefs", Some("EQHXZ8M8AV")),
+            false
+        ));
+        // prefix of a longer, different id
+        assert!(!is_browser(
+            &app("com.google.ChromeEvil", Some("EQHXZ8M8AV")),
+            false
+        ));
     }
 
     fn open(exe: &str, path: &str) -> Event {

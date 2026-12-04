@@ -40,6 +40,7 @@ fn label(src: Source) -> &'static str {
         Source::NetPoll => "net",
         Source::Persist => "persist",
         Source::Inventory => "inventory",
+        Source::Names => "names",
         Source::EsNative => "es-native",
         Source::Ne => "ne",
         Source::Replay => "replay",
@@ -83,6 +84,7 @@ impl Health {
                     "Add-ons installed in your code editors and AI tools",
                     300,
                 ),
+                s("names", "Website names for network connections", hb),
             ],
         }
     }

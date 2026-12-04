@@ -44,6 +44,8 @@ pub enum Source {
     Persist,
     /// installed extensions / MCP config scan
     Inventory,
+    /// website names seen locally in DNS answers and TLS handshakes
+    Names,
     /// native EndpointSecurity system extension (v2)
     EsNative,
     /// NEFilterDataProvider system extension (v2)
@@ -172,6 +174,16 @@ pub enum EventKind {
     InventoryChanged {
         item: InventoryItem,
         change: Change,
+    },
+
+    /// An address was seen to belong to a website name (from a DNS answer
+    /// or the name an app sent when opening a secure connection). Used to
+    /// name network destinations; never stored on its own.
+    HostnameSeen {
+        ip: String,
+        host: String,
+        /// "dns" or "tls"
+        via: String,
     },
 
     /// Sensor self-reporting (dropped events, degraded mode, restarts).

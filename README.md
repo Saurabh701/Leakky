@@ -88,7 +88,8 @@ Secrets that appear in command lines are replaced with `[REDACTED]` before anyth
 | 🧷 **Persistence** | New LaunchAgents/LaunchDaemons and background items; changes to shell startup files and `authorized_keys` |
 | 💉 **Tampering** | `DYLD_INSERT_LIBRARIES` injection, taking control of another process (task ports), code-signature changes, privacy-permission (TCC) changes |
 | 📦 **Supply chain** | New or updated editor extensions and MCP servers, and new behaviour right after an update |
-| 🧭 **Attribution** | Process tree plus the "responsible" process, extension and MCP-server pinning, with confidence levels |
+| 🧭 **Attribution** | Process tree plus the "responsible" process, extension and MCP-server pinning, with confidence levels. Each step names the **app** you'd recognise ("Google Chrome", not its helper process) |
+| 🌐 **Website names** | Destinations are shown as names like `github.com`, learned locally from the Mac's own DNS answers and from the name an app sends when opening a secure connection. Leakky never sends a lookup of its own |
 | 📈 **Learning** | Per-program baselines over the first 7 days; new behaviour after that is pointed out |
 | 🖥️ **Dashboard** | Local web page with plain-language alerts, dismiss/mute with expiry, and an append-only change history |
 | 🔔 **Notifications** | A desktop notification for each new **Act now** alert, even with the dashboard closed (`--notify high` adds Check soon, `--notify off` turns them off). Never for repeats or muted alerts, at most 3 per 10 minutes, and no file paths, since notifications can show on the lock screen |
@@ -271,7 +272,11 @@ much as what it detects. These are the controls it has (described, not audited):
 - 🤐 **Private by default.** The database is root-only, and token-shaped secrets in command lines are
   redacted before storage. It records *which* files programs open, never what's in them; the only
   files it reads itself are its inputs (extension manifests, MCP configs, launch items, permission
-  settings). Only the user at the screen is watched unless you pass `--all-users`.
+  settings). To name network destinations it reads two things locally: DNS answers and the
+  website name at the start of secure connections. Those names stay in memory; a name is saved
+  only as part of a flagged connection. New destinations are remembered by address block, never
+  by name, and web browsers get no "new site" notes, so the database never becomes a browsing history. Only the user at the screen is watched
+  unless you pass `--all-users`.
 
 ## What it can't do
 
@@ -285,7 +290,9 @@ much as what it detects. These are the controls it has (described, not audited):
   - An attacker who reads the rules can try to work around them, for example by acting through
     built-in tools like `python3` or `osascript`.
 - **It doesn't see inside traffic.** It sees where data went and how much, not what was sent.
-  Destinations are often IP addresses, and very short connections (under about 2 seconds) can be missed.
+  A destination is shown as an address when no name was seen for it (e.g. some encrypted DNS
+  setups, or apps that hide the name in the secure-connection setup). Very short connections
+  (under about 2 seconds) can be missed.
 - **Its view depends on `eslogger`.** A macOS update could change it. Leakky shows a "partly
   blind" warning when it can't read the feed, rather than a false all-clear.
 - **No signed releases yet.** You build from source, and Full Disk Access must be re-granted
@@ -349,7 +356,7 @@ A rule looks like this:
 | Dashboard: plain-language alerts, dismiss/mute, audit log, unprivileged web server | ✅ Done |
 | Self-protection: trusted paths, health checks, tamper evidence, resource limits | ✅ Done |
 | Desktop notifications for serious new alerts | ✅ Done |
-| Hostnames for network destinations | 🔜 Next |
+| Website names for network destinations | ✅ Done |
 | Evaluation against real-world samples, not just bundled scenarios | Planned |
 | Signed and notarized releases (Full Disk Access survives updates) | Planned |
 | v2: Swift Endpoint Security and Network Extension sensors in a signed app | Planned |
@@ -359,7 +366,7 @@ A rule looks like this:
 ```sh
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked                        # 110 tests (plus 104 rule tests), no root needed
+cargo test --locked                        # 125 tests (plus 104 rule tests), no root needed
 cargo run -p leakky -- rules check         # rules and their inline tests
 ```
 

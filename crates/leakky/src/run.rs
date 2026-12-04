@@ -11,8 +11,8 @@ use lk_engine::score::{notify_policy, NotifyPolicy};
 use lk_engine::{Engine, EngineConfig};
 use lk_schema::{EventKind, ProcessRef};
 use lk_sensors::{
-    eslogger::EsloggerSensor, inventory::InventorySensor, netpoll::NetPollSensor, now_ms,
-    persistence::PersistenceSensor, Sensor,
+    eslogger::EsloggerSensor, inventory::InventorySensor, names::NamesSensor,
+    netpoll::NetPollSensor, now_ms, persistence::PersistenceSensor, Sensor,
 };
 use lk_store::redact::redact_str;
 use lk_store::{Retention, Store};
@@ -421,6 +421,7 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
             all_users: o.all_users,
             ..Default::default()
         }),
+        Box::new(NamesSensor),
         Box::new(InventorySensor {
             state_path: Some(state_dir.join("inventory-snapshot.json")),
             all_users: o.all_users,
@@ -459,6 +460,7 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
     let started = now_ms();
     let mut stop_reason: Option<&str> = None;
     let mut store_failing = false;
+    let mut hosts = crate::hostnames::HostCache::default();
     // Who's at the screen (refreshed every 10 s); see `watched_process`.
     let mut console = lk_sensors::console_uid();
     tracing::info!(
@@ -471,7 +473,18 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
     loop {
         tokio::select! {
             ev = rx.recv() => {
-                let Some(ev) = ev else { break };
+                let Some(mut ev) = ev else { break };
+                // Website names: remembered in memory, never stored on their own.
+                if let EventKind::HostnameSeen { ip, host, via } = &ev.kind {
+                    hosts.insert(ip, host, via == "tls", ev.ts);
+                    continue;
+                }
+                // Name the destination, so people see "github.com", not an address.
+                if let EventKind::NetConnection { remote, remote_host, .. } = &mut ev.kind {
+                    if remote_host.is_none() {
+                        *remote_host = hosts.lookup(remote, ev.ts).map(str::to_owned);
+                    }
+                }
                 // Polled network events carry only a pid: take the owner
                 // from the process table.
                 let uid = ev
@@ -561,6 +574,7 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                     findings,
                     processes = pl.engine.table.len(),
                     not_stored = st.not_stored,
+                    names = hosts.len(),
                     db_kb = db_bytes(o.db) / 1024,
                     %top,
                     "stats"

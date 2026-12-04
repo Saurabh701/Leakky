@@ -217,6 +217,7 @@ pub fn run(cfg: Result<Loaded>) -> Result<bool> {
         Box::new(NetPollSensor::default()),
         Box::new(PersistenceSensor::default()),
         Box::new(InventorySensor::default()),
+        Box::new(lk_sensors::names::NamesSensor),
     ];
     sections.push(("sensors", sensors.iter().flat_map(|s| s.check()).collect()));
     let rule_check = match &cfg {

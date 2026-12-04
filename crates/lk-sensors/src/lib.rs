@@ -7,6 +7,7 @@
 
 pub mod eslogger;
 pub mod inventory;
+pub mod names;
 pub mod netpoll;
 pub mod persistence;
 pub mod secure;

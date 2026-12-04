@@ -91,6 +91,7 @@ Secrets that appear in command lines are replaced with `[REDACTED]` before anyth
 | 🧭 **Attribution** | Process tree plus the "responsible" process, extension and MCP-server pinning, with confidence levels |
 | 📈 **Learning** | Per-program baselines over the first 7 days; new behaviour after that is pointed out |
 | 🖥️ **Dashboard** | Local web page with plain-language alerts, dismiss/mute with expiry, and an append-only change history |
+| 🔔 **Notifications** | A desktop notification for each new **Act now** alert, even with the dashboard closed (`--notify high` adds Check soon, `--notify off` turns them off). Never for repeats or muted alerts, at most 3 per 10 minutes, and no file paths, since notifications can show on the lock screen |
 
 That's 40 YAML rules (with 104 built-in tests), 5 multi-step sequence detections, and
 per-program baselines. The wallet, password-manager, chat and browser-data rules cover **any**
@@ -184,7 +185,7 @@ what makes `replay` and the tests deterministic. Design details are in
 | `leakky replay FILE` | Run the engine over recorded events (`--json`, `--db`, `--min-severity`) |
 | `leakky ui --serve --db FILE` | Browse a database without the daemon |
 | `leakky rules check` | Validate rules and run their built-in tests |
-| `leakky run` | The daemon itself (`--all-users`, `--no-ui`, `--ui-port`, `--sample-raw`) |
+| `leakky run` | The daemon itself (`--notify`, `--all-users`, `--no-ui`, `--ui-port`, `--sample-raw`) |
 
 ## FAQ
 
@@ -347,7 +348,7 @@ A rule looks like this:
 | Engine: attribution, rules, sequence detection, baselines, scoring | ✅ Done |
 | Dashboard: plain-language alerts, dismiss/mute, audit log, unprivileged web server | ✅ Done |
 | Self-protection: trusted paths, health checks, tamper evidence, resource limits | ✅ Done |
-| Desktop notifications | 🔜 Next |
+| Desktop notifications for serious new alerts | ✅ Done |
 | Hostnames for network destinations | 🔜 Next |
 | Evaluation against real-world samples, not just bundled scenarios | Planned |
 | Signed and notarized releases (Full Disk Access survives updates) | Planned |

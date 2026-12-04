@@ -310,8 +310,14 @@ args redaction (regex for common token shapes: `ghp_`, `sk-`, `AKIA`, JWTs,
   risk) · **Actor profile** (timeline, endpoints, files, children, permissions) ·
   **Permissions** (TCC matrix) · **Persistence** · **Sensor health**.
 
-Notifications: `osascript -e 'display notification …'` run as the console user (v1);
-`UNUserNotificationCenter` from the menu-bar app (v2).
+Notifications (`notify.rs`): `osascript` run as the console user (`launchctl asuser` +
+`sudo -u`), since a root process can't post to the user's Notification Centre;
+`UNUserNotificationCenter` from the menu-bar app in v2.
+- Default: new **critical** alerts only (`--notify critical|high|off`). Only `new_alert` and
+  never muted ones; at most 3 per 10 minutes, the rest summed up as "N more"; with nobody at
+  the screen they're held and summed up at the next login.
+- All text reaches AppleScript as `argv`, never as script source (names are attacker-
+  influenced). Title and program name only, no paths (lock-screen privacy).
 
 ---
 

@@ -1,7 +1,7 @@
 //! `leakky run`: the daemon. Needs root + Full Disk Access (eslogger).
 //!
 //! M0 scope: sensors → engine → SQLite, findings logged to stderr.
-//! TODO(M4): notifications (osascript as console user), web UI on 127.0.0.1:7878.
+//! Serious new alerts also raise a desktop notification (see notify.rs).
 
 use crate::config::Loaded;
 use crate::pipeline::{short, Pipeline};
@@ -31,6 +31,8 @@ pub struct Options<'a> {
     pub allow_unsafe_paths: bool,
     /// Watch every user, not just the one logged in at the screen.
     pub all_users: bool,
+    /// Lowest severity that raises a desktop notification; None = off.
+    pub notify: Option<lk_schema::Severity>,
     /// Dashboard port; None disables it.
     pub ui_port: Option<u16>,
     /// Open the dashboard in the (sudo) user's browser once it's listening.
@@ -315,6 +317,8 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
     }
     let _instance_lock = lock_instance(&data_dir.join("leakky.lock"))?;
     let explain = crate::ui::explanations(&cfg.rules);
+    let titles = explain.clone(); // plain alert titles for notifications
+    let mut notifier = crate::notify::Notifier::new(o.notify);
     let store = Store::open(o.db).with_context(|| format!("opening {}", o.db.display()))?;
     let mut resolver = cfg.resolver()?;
     let mut bundles = BundleIds::default();
@@ -521,6 +525,16 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                 for (f, rec) in h.findings {
                     let detail = redact_str(&f.detail);
                     let chain = chain.join(" ← ");
+                    // The notifier sees every finding (it logs muted and
+                    // repeat skips itself). Who's at the screen is read now,
+                    // not from the 10 s tick: after a fast user switch, a
+                    // stale uid would show the alert to the previous user.
+                    let at_screen = lk_sensors::console_uid();
+                    if let Some(n) = notifier.on_finding(&f, &rec, &titles, now_ms(), at_screen.is_some()) {
+                        if let Some(uid) = at_screen {
+                            crate::notify::send(n, uid);
+                        }
+                    }
                     if rec.muted {
                         tracing::debug!(rule = %f.rule_id, actor = %f.actor.key(), "muted finding");
                         continue;
@@ -530,7 +544,6 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                         NotifyPolicy::HourlyDigest => tracing::info!(severity = ?f.severity, rule = %f.rule_id, actor = %f.actor.key(), %chain, "{}: {detail}", f.title),
                         NotifyPolicy::UiOnly => tracing::debug!(severity = ?f.severity, rule = %f.rule_id, actor = %f.actor.key(), "{}: {detail}", f.title),
                     }
-                    // TODO(M4): notify on rec.new_alert per policy.
                 }
             }
             _ = stats_tick.tick() => {
@@ -596,6 +609,10 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
             }
             _ = health_tick.tick() => {
                 let now = now_ms();
+                let at_screen = lk_sensors::console_uid();
+                if let (Some(n), Some(uid)) = (notifier.flush(now, at_screen.is_some()), at_screen) {
+                    crate::notify::send(n, uid);
+                }
                 let c = lk_sensors::console_uid();
                 if c != console {
                     tracing::info!(uid = ?c, "watching the user now logged in at the screen");

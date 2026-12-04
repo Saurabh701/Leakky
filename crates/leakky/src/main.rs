@@ -7,6 +7,7 @@ mod config;
 mod dashboard;
 mod doctor;
 mod health;
+mod notify;
 mod pipeline;
 mod replay;
 mod run;
@@ -58,6 +59,9 @@ enum Cmd {
         /// screen (only with their knowledge: it records their activity too)
         #[arg(long)]
         all_users: bool,
+        /// Desktop notifications for new alerts at this level or above
+        #[arg(long, value_enum, default_value_t = NotifyLevel::Critical)]
+        notify: NotifyLevel,
         /// Dashboard port on 127.0.0.1
         #[arg(long, default_value_t = ui::DEFAULT_PORT)]
         ui_port: u16,
@@ -116,6 +120,27 @@ enum Cmd {
 enum RulesCmd {
     /// Validate rule files and run every rule's inline tests
     Check,
+}
+
+/// Which new alerts raise a desktop notification.
+#[derive(Clone, Copy, ValueEnum)]
+enum NotifyLevel {
+    /// "Act now" only (default)
+    Critical,
+    /// "Check soon" and "Act now"
+    High,
+    /// No desktop notifications
+    Off,
+}
+
+impl From<NotifyLevel> for Option<Severity> {
+    fn from(n: NotifyLevel) -> Self {
+        match n {
+            NotifyLevel::Critical => Some(Severity::Critical),
+            NotifyLevel::High => Some(Severity::High),
+            NotifyLevel::Off => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -244,6 +269,7 @@ async fn main() -> ExitCode {
             sample_raw,
             allow_unsafe_paths,
             all_users,
+            notify,
             ui_port,
             no_ui,
             no_open,
@@ -257,6 +283,7 @@ async fn main() -> ExitCode {
                     sample_raw,
                     allow_unsafe_paths,
                     all_users,
+                    notify: notify.into(),
                     ui_port: (!no_ui).then_some(ui_port),
                     open_browser: !no_open,
                 },

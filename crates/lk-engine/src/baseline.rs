@@ -56,12 +56,10 @@ impl Feature {
     }
 }
 
-/// Endpoint identity for baselines: hostname when known, else IPv4 /24 or the
-/// first three IPv6 groups, so CDN churn within a block isn't "new".
-pub fn endpoint_key(remote: &str, host: Option<&str>) -> String {
-    if let Some(h) = host.filter(|h| !h.is_empty()) {
-        return h.to_ascii_lowercase();
-    }
+/// Endpoint identity for baselines: the IPv4 /24 or the first three IPv6
+/// groups, so CDN churn within a block isn't "new". Never the website name,
+/// so a baseline can't become a list of sites visited.
+pub fn endpoint_key(remote: &str) -> String {
     let ip = match remote.rsplit_once(':') {
         Some((ip, port)) if port.parse::<u16>().is_ok() => ip,
         _ => remote,
@@ -346,14 +344,7 @@ mod tests {
 
     #[test]
     fn endpoint_keys() {
-        assert_eq!(endpoint_key("203.0.113.50:443", None), "203.0.113.0/24");
-        assert_eq!(
-            endpoint_key("203.0.113.50:443", Some("Paste.Example.NET")),
-            "paste.example.net"
-        );
-        assert_eq!(
-            endpoint_key("[2606:4700:10::1]:443", None),
-            "2606:4700:10::/48"
-        );
+        assert_eq!(endpoint_key("203.0.113.50:443"), "203.0.113.0/24");
+        assert_eq!(endpoint_key("[2606:4700:10::1]:443"), "2606:4700:10::/48");
     }
 }

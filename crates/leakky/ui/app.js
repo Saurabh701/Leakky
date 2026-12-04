@@ -162,7 +162,9 @@ function who(key) {
       return { name: last.charAt(0).toUpperCase() + last.slice(1), kind: "App" };
     }
     case "bin":
-      return { name: base(tail), kind: "command-line program" };
+      // same name the activity sentence uses (programName), so one process
+      // isn't named two ways in one row
+      return { name: programName(tail), kind: /\.app(?:\.bundle)?\//.test(tail) ? "part of an app" : "command-line program" };
     default:
       return { name: key, kind: "" };
   }

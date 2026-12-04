@@ -163,7 +163,7 @@ question name) and (2) the SNI of TLS ClientHellos to port 443 (BPF-filtered to 
 records). Results are `HostnameSeen` events that fill an in-memory IP → name cache (20 k entries,
 6 h TTL; a TLS name beats a DNS answer), used to set `remote_host` on `NetConnection` events.
 Never stored on their own. Baselines stay keyed by IP block (not names), and web browsers are
-excluded from new-endpoint learning, so no browsing history accumulates in the database.
+learned but get no "new site" notes, so no browsing history accumulates in the database.
 
 ### 4.4 `inventory` — what's installed
 

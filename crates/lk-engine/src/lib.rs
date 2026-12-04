@@ -435,7 +435,7 @@ impl Engine {
                 remote_host,
                 ..
             } => {
-                let key = endpoint_key(remote, None);
+                let key = endpoint_key(remote);
                 let shown = remote_host.clone().unwrap_or_else(|| key.clone());
                 Some(Feature::Remote(key, shown))
             }

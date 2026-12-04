@@ -274,8 +274,8 @@ much as what it detects. These are the controls it has (described, not audited):
   files it reads itself are its inputs (extension manifests, MCP configs, launch items, permission
   settings). To name network destinations it reads two things locally: DNS answers and the
   website name at the start of secure connections. Those names stay in memory; a name is saved
-  only as part of a flagged connection, and web browsers aren't tracked for "new sites" at all,
-  so the database never becomes a browsing history. Only the user at the screen is watched
+  only as part of a flagged connection. New destinations are remembered by address block, never
+  by name, and web browsers get no "new site" notes, so the database never becomes a browsing history. Only the user at the screen is watched
   unless you pass `--all-users`.
 
 ## What it can't do

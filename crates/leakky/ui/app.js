@@ -106,11 +106,14 @@ const base = (p) => (p || "").split("/").filter(Boolean).pop() || p || "a proces
  *  Python.app) isn't an app anyone installed, so it keeps its own name. */
 function programName(exe) {
   if (!exe) return "A program";
-  const m = exe.match(/^(.*?)\/([^/]+)\.app(?:\.bundle)?\//);
+  const m = exe.match(/^(.*?)\/([^/]+)\.app(?:\.bundle)?\/(.*)$/);
   if (m && !/\.framework\//.test(m[1])) {
     const app = m[2];
     const proc = base(exe);
-    return proc === app ? app : `${app} (its “${proc}” helper)`;
+    // The app's own main program (Contents/MacOS/<name>) is the app, even
+    // when its file is named differently (VS Code's is "Electron").
+    const main = /^Contents\/MacOS\/[^/]+$/.test(m[3]);
+    return main || proc === app ? app : `${app} (its “${proc}” helper)`;
   }
   return base(exe);
 }

@@ -366,7 +366,7 @@ A rule looks like this:
 ```sh
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked                        # 110 tests (plus 104 rule tests), no root needed
+cargo test --locked                        # 125 tests (plus 104 rule tests), no root needed
 cargo run -p leakky -- rules check         # rules and their inline tests
 ```
 

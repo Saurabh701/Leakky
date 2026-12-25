@@ -1,0 +1,47 @@
+#!/bin/bash
+# Runs as root after the files are in place: the same setup as ./install.sh.
+# Keeps existing alerts, history and any rule files the user added.
+set -euo pipefail
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+# Hidden account with no password, so the dashboard never runs as root
+if ! id -u _leakky >/dev/null 2>&1; then
+  n=""
+  for i in $(seq 250 400); do
+    if [ -z "$(dscl . -search /Users UniqueID "$i")" ] &&
+       [ -z "$(dscl . -search /Groups PrimaryGroupID "$i")" ]; then n=$i; break; fi
+  done
+  if [ -z "$n" ]; then echo "No free system id" >&2; exit 1; fi
+  dscl . -create /Groups/_leakky
+  dscl . -create /Groups/_leakky PrimaryGroupID "$n"
+  dscl . -create /Groups/_leakky RealName "Leakky dashboard"
+  dscl . -create /Groups/_leakky Password '*'
+  dscl . -create /Users/_leakky
+  dscl . -create /Users/_leakky UniqueID "$n"
+  dscl . -create /Users/_leakky PrimaryGroupID "$n"
+  dscl . -create /Users/_leakky UserShell /usr/bin/false
+  dscl . -create /Users/_leakky NFSHomeDirectory /var/empty
+  dscl . -create /Users/_leakky RealName "Leakky dashboard"
+  dscl . -create /Users/_leakky Password '*'
+  dscl . -create /Users/_leakky IsHidden 1
+fi
+
+# Data folder: only root, plus read access for the dashboard
+install -d -o root -g _leakky -m 750 "/Library/Application Support/Leakky"
+install -d -o root -g wheel -m 755 "/Library/Application Support/Leakky/rules"
+install -o root -g wheel -m 644 /usr/local/libexec/leakky/rules/*.yaml \
+  "/Library/Application Support/Leakky/rules/"
+
+# The `leakky` Terminal command, unless something else has that name
+[ -d /usr/local/bin ] || install -d -o root -g wheel -m 755 /usr/local/bin
+if [ -L /usr/local/bin/leakky ] || [ ! -e /usr/local/bin/leakky ]; then
+  ln -sfn /usr/local/libexec/leakky/leakky /usr/local/bin/leakky
+fi
+
+/usr/local/libexec/leakky/start-monitor.sh
+
+# Open the app for whoever is at the screen, never as root
+uid=$(stat -f %u /dev/console)
+if [ "$uid" -ge 500 ]; then
+  launchctl asuser "$uid" sudo -u "#$uid" open /Applications/Leakky.app || true
+fi

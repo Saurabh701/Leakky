@@ -132,6 +132,35 @@
     state.data = real;
     paint(true);
 
+    const was = [state.mode, state.lastOk];
+    state.data = { ...real, attention: [] };
+    [state.mode, state.lastOk] = ["live", Date.now() - 120e3];
+    check("the menu bar never repeats old news", appStatus().title === "No recent news from Leakky", appStatus().title);
+    [state.mode, state.lastOk] = was;
+    state.data = real;
+
+    // More new events than one request returns: none may go missing
+    const realApi = window.api;
+    const kept = [state.tl, state.tlMore];
+    let newest = 150;
+    window.api = async (path) => {
+      const before = Number(new URLSearchParams(path.split("?")[1]).get("before")) || newest + 1;
+      return Array.from({ length: Math.min(100, before - 1) }, (_, i) => ({ ...(kept[0] || [])[0], id: before - 1 - i }));
+    };
+    try {
+      state.tl = null;
+      await loadTimeline();
+      newest = 400;
+      await loadTimeline();
+      for (let i = 0; i < 10 && state.tlMore; i++) await loadOlderDays();
+      check("Activity never skips events", new Set(state.tl.map((e) => e.id)).size === 400, state.tl.length);
+    } finally {
+      window.api = realApi;
+      [state.tl, state.tlMore] = kept;
+    }
+    paint(true);
+    check("Apps on Home open the app", $$("#home-apps a.item").every((a) => a.hash.startsWith("#/apps/")) && $$("#home-apps a.item").length, text("#home-apps"));
+
     // Names come from programs we don't trust
     const evil = "<img src=x onerror=window.pwned=1>";
     state.data = { ...real, attention: [{ ...leak, actor_key: `app:${evil}`, title: evil, rule_id: "none" }] };

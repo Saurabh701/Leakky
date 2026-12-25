@@ -141,12 +141,21 @@ async function loadTimeline() {
     return;
   }
   const known = new Set(state.tl.map((e) => e.id));
+  if (top.length === TL_PAGE && !top.some((e) => known.has(e.id))) {
+    // More arrived than one request returns: start again from the newest, so
+    // “Show older days” reaches the ones in between.
+    state.tl = top;
+    state.tlMore = true;
+    return;
+  }
   state.tl = [...top.filter((e) => !known.has(e.id)), ...state.tl];
 }
 
 async function loadOlderDays() {
-  const ids = state.tl.map((e) => e.id);
-  const older = await api(`/api/events?${tlQuery({ before: Math.min(...ids) })}`);
+  const oldest = () => Math.min(...state.tl.map((e) => e.id));
+  const before = oldest();
+  const older = await api(`/api/events?${tlQuery({ before })}`);
+  if (oldest() !== before) return; // the list was reloaded meanwhile
   state.tl = state.tl.concat(older);
   state.tlMore = older.length === TL_PAGE;
   paint(true);

@@ -16,6 +16,12 @@ enum Monitor {
         case leakky, nobody, other(String), unknown
     }
 
+    /// Is the background monitor itself running? It can be while its page
+    /// isn't. Runs launchctl, so call it off the main thread.
+    static func isWatching() -> Bool {
+        run("/bin/launchctl", ["print", "system/dev.leakky.daemon"])?.contains("\n\tstate = running\n") ?? false
+    }
+
     static var isInstalled: Bool { FileManager.default.fileExists(atPath: binary) }
 
     /// Runs netstat, so call it off the main thread.

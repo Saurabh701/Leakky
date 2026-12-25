@@ -507,10 +507,19 @@ async function appSignIn(nonce) {
   return ok;
 }
 
+/** The app calls this after checking that this page's server is really
+ *  Leakky. In the app nothing else refreshes on a timer. */
+async function appTick() {
+  if ($("signin").hidden && !(state.data && state.mode !== "live")) await refresh();
+  return appStatus();
+}
+
 /** What the menu bar shows. Never claims more than Home does. */
 function appStatus() {
   if (!$("signin").hidden) return { state: "signed-out", title: "Signed out", urgent: false };
   if (!state.data) return { state: "offline", title: "Leakky isn't answering", urgent: false };
+  // A request that hangs isn't an error, but its old answer isn't news either.
+  if (state.mode === "live" && Date.now() - state.lastOk > 90e3) return { state: "offline", title: "No recent news from Leakky", urgent: false };
   const d = state.data;
   const s = homeStatus(d);
   return {
@@ -718,6 +727,7 @@ const AUDIT_WORDS = {
 /** "dashboard (Chrome)" → "from your browser (Chrome)". */
 function clientWords(c) {
   if (c === "leakky") return "automatically";
+  if (c === "dashboard (Leakky app)") return "in the Leakky app";
   const m = /^dashboard \((.*)\)$/.exec(c || "");
   return m ? `from your browser (${m[1]})` : `by ${c}`;
 }
@@ -1072,6 +1082,8 @@ async function loadEvents(reset) {
   const known = new Set(state.events.map((e) => e.id));
   const fresh = top.filter((e) => !known.has(e.id));
   if (!fresh.length) return;
+  // More arrived than one request returns: start again, or some would be missing.
+  if (fresh.length === top.length && top.length === 100) state.pages = 1;
   state.events = state.pages === 1 ? top : [...fresh, ...state.events];
   renderEvents(new Set(fresh.map((e) => e.id)));
 }
@@ -1080,6 +1092,7 @@ async function loadOlder() {
   const last = state.events[state.events.length - 1];
   if (!last) return;
   const older = await api(`/api/events?${eventsQuery({ before: last.id })}`);
+  if (state.events[state.events.length - 1].id !== last.id) return; // reloaded meanwhile
   state.pages += 1;
   state.events = state.events.concat(older);
   renderEvents();
@@ -1253,7 +1266,7 @@ function wire() {
   $("more").addEventListener("click", loadOlder);
   $("help-btn").addEventListener("click", openHelp);
   if (APP) {
-    $("signin-how").replaceChildren("Enter your Mac password to see your alerts.");
+    $("signin-how").replaceChildren("Enter your Mac password to see your alerts. You do this again after each restart, and at least every 7 days.");
     $("signin-why").replaceChildren("The password goes to macOS, not to Leakky. It stops other programs on this Mac from signing in and hiding alerts.");
     $("signin").append(h("p", {}, appButton("Sign in…", "sign-in", true)));
   }
@@ -1270,6 +1283,7 @@ function wire() {
   let ticks = 0;
   setInterval(() => {
     ticks += 1;
+    if (APP) return; // appTick, once the app has checked the server
     if (state.mode !== "live" && state.data) return;
     if (!state.data && !$("signin").hidden) return;
     if (!document.hidden || ticks % 6 === 0) refresh();

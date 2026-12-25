@@ -18,4 +18,4 @@ target/debug/leakky --rules rules ui --serve --no-open --db "$tmp/ui.db" --port 
 server=$!
 trap 'kill "$server" 2>/dev/null || true' EXIT
 for _ in $(seq 40); do [ -s "$tmp/link" ] && break; sleep 0.25; done
-"$tmp/Leakky.app/Contents/MacOS/Leakky" "$(tail -1 "$tmp/link")" "$shots"
+BASH_ENV=/dev/null "$tmp/Leakky.app/Contents/MacOS/Leakky" "$(tail -1 "$tmp/link")" "$shots"

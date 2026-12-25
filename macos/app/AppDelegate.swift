@@ -15,10 +15,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     let notice = Notice()
     private var item: NSStatusItem!
     let statusLine = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
+    let signInItem = NSMenuItem(title: "Sign In…", action: #selector(signInFromMenu), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
     private var loaded = false
     private var checking = false
     private var downSince: Date?
+    private var hiddenTicks = 0
+    private(set) var lastAnswer = Date()
+    /// Longer than two refreshes with the window closed.
+    static let staleAfter: TimeInterval = 90
     /// Where the page comes from. Only the test build can change it.
     var base = URL(string: "http://127.0.0.1:\(Monitor.port)/")!
     var verifyOwner = true
@@ -36,7 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             && e?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
         if !atLogin { showWindow() }
         check()
-        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.tick() }
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.timerFired() }
         #endif
     }
 
@@ -54,6 +59,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         #if DEV
         config.websiteDataStore = .nonPersistent()
         #endif
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        config.applicationNameForUserAgent = "LeakkyApp/\(version)"
         // Keep the menu bar up to date while the window is closed.
         if #available(macOS 14, *) { config.preferences.inactiveSchedulingPolicy = .none }
         web = WKWebView(frame: .zero, configuration: config)
@@ -115,7 +122,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusLine.isEnabled = false
         let still = NSMenuItem(title: "Quitting doesn't stop the monitoring", action: nil, keyEquivalent: "")
         still.isEnabled = false
-        for i in [statusLine, .separator(),
+        signInItem.isHidden = true
+        for i in [statusLine, signInItem, .separator(),
                   NSMenuItem(title: "Open Leakky", action: #selector(showWindow), keyEquivalent: ""),
                   loginItem, .separator(),
                   NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""), still] {
@@ -146,8 +154,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         web.isHidden = true
     }
 
-    private func setStatus(_ title: String, symbol: String) {
+    private func setStatus(_ title: String, symbol: String, signedOut: Bool = false) {
         statusLine.title = title
+        signInItem.isHidden = !signedOut
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Leakky: \(title)")
         image?.isTemplate = true
         item.button?.image = image
@@ -156,40 +165,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // MARK: Is the monitor there?
 
-    func tick() {
-        guard loaded else { return check() }
-        web.evaluateJavaScript("appStatus()") { [weak self] value, _ in
-            guard let self, self.loaded else { return }
-            let s = value as? [String: Any]
-            let title = s?["title"] as? String ?? "Leakky isn't answering"
-            switch s?["state"] as? String {
-            case "ok": self.setStatus(title, symbol: s?["urgent"] as? Bool == true ? "exclamationmark.shield.fill" : "shield.fill")
-            case "partial": self.setStatus(title, symbol: s?["urgent"] as? Bool == true ? "exclamationmark.shield.fill" : "shield.lefthalf.filled")
-            case "signed-out": self.setStatus("Signed out", symbol: "shield")
-            default:
-                self.setStatus(title, symbol: "shield.slash")
-                self.check()
-            }
+    /// Every 5 s, or every 30 s while the window is closed.
+    private func timerFired() {
+        if loaded && !window.isVisible {
+            hiddenTicks += 1
+            guard hiddenTicks % 6 == 0 else { return }
         }
+        check()
     }
 
-    /// Load the page only if Leakky itself is serving it.
+    /// Find out who is on Leakky's port, then act on it. While the page is
+    /// open this comes before every refresh: the page never refreshes by
+    /// itself in the app, so it doesn't keep talking to whatever took over.
     func check() {
-        guard verifyOwner else { return load() }
+        guard verifyOwner else { return apply(.leakky) }
         guard !checking else { return }
         checking = true
         DispatchQueue.global(qos: .userInitiated).async {
             let owner = Monitor.owner()
+            let watching = owner == .nobody && Monitor.isWatching()
             DispatchQueue.main.async {
                 self.checking = false
-                self.apply(owner)
+                self.apply(owner, watching: watching)
             }
+        }
+    }
+
+    /// Have the page fetch the latest and say what the menu bar should show.
+    func refresh() {
+        checkStale()
+        web.callAsyncJavaScript("return await appTick()", arguments: [:], in: nil, in: .page) { [weak self] r in
+            guard let self, self.loaded, case .success(let value) = r, let s = value as? [String: Any],
+                  let title = s["title"] as? String else { return }
+            self.lastAnswer = Date()
+            let urgent = s["urgent"] as? Bool == true
+            switch s["state"] as? String {
+            case "ok": self.setStatus(title, symbol: urgent ? "exclamationmark.shield.fill" : "shield.fill")
+            case "partial": self.setStatus(title, symbol: urgent ? "exclamationmark.shield.fill" : "shield.lefthalf.filled")
+            case "signed-out": self.setStatus("Sign in to see alerts", symbol: "shield", signedOut: true)
+            default: self.setStatus(title, symbol: "shield.slash")
+            }
+        }
+    }
+
+    /// Old news must not keep saying "All quiet".
+    func checkStale(now: Date = Date()) {
+        if now.timeIntervalSince(lastAnswer) > Self.staleAfter {
+            setStatus("No recent news from Leakky", symbol: "shield.slash")
         }
     }
 
     private func load() {
         guard !loaded else { return }
         loaded = true
+        lastAnswer = Date()
         web.load(URLRequest(url: base))
     }
 
@@ -199,12 +228,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         web.loadHTMLString("", baseURL: nil)
     }
 
-    func apply(_ owner: Monitor.Owner) {
+    func apply(_ owner: Monitor.Owner, watching: Bool = false) {
         if owner != .leakky { unload() }
         if owner != .nobody { downSince = nil }
         switch owner {
         case .leakky:
-            load()
+            // Until the page has opened, there is nothing to refresh.
+            if !loaded { load() } else if !web.isHidden { refresh() }
         case .other(let who):
             setStatus("Another program is posing as Leakky", symbol: "exclamationmark.shield.fill")
             showNotice("exclamationmark.shield", "Another program is using Leakky's address",
@@ -223,6 +253,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if Date().timeIntervalSince(since) < 20 {
                 setStatus("Starting…", symbol: "shield")
                 showNotice("shield", "Starting…", "Waiting for Leakky's monitor.")
+            } else if watching {
+                setStatus("Watching, but can't show alerts", symbol: "shield.lefthalf.filled")
+                showNotice("shield.lefthalf.filled", "Leakky is watching, but its page isn't opening",
+                           "The monitor is still running and records what it finds. It tries to open the page again every 30 seconds.")
             } else {
                 setStatus("Not running", symbol: "shield.slash")
                 showNotice("shield.slash", "Leakky isn't running",
@@ -249,6 +283,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    @objc private func signInFromMenu() {
+        showWindow()
+        signIn()
+    }
+
     private func signIn() {
         switch Monitor.asAdmin(.signIn, why: "Leakky needs your password to show your alerts.") {
         case .failure(let f): if !f.cancelled { say("Couldn't sign in", f.message) }
@@ -257,7 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 return say("Couldn't sign in", "Leakky's monitor gave an answer this app doesn't understand. Install the latest version of Leakky.")
             }
             web.callAsyncJavaScript("return await appSignIn(nonce)", arguments: ["nonce": nonce], in: nil, in: .page) { [weak self] r in
-                if case .success(let ok) = r, ok as? Bool == true { self?.tick() } else {
+                if case .success(let ok) = r, ok as? Bool == true { self?.check() } else {
                     self?.say("Couldn't sign in", "The sign-in didn't go through. Try again.")
                 }
             }
@@ -310,7 +349,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         guard loaded else { return }
         web.isHidden = false
         notice.isHidden = true
-        tick()
+        refresh()
     }
 
     func webView(_: WKWebView, didFail _: WKNavigation!, withError _: Error) { failed() }

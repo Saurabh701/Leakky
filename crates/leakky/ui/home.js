@@ -109,7 +109,7 @@ function renderHomeApps({ attention }) {
     ...(apps.length
       ? apps.map((e) => {
         const w = who(e.key);
-        return h("div", { className: "item" },
+        return h("a", { className: "item", href: `#/apps/${encodeURIComponent(e.key)}` },
           kindIcon(e.key),
           h("span", { className: "item-b" }, h("strong", { text: w.name }), h("span", { className: "muted", text: w.kind })),
           h("span", { className: "muted num", text: e.n === 1 ? "1 alert" : `${e.n} alerts` }));

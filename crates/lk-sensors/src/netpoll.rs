@@ -202,28 +202,36 @@ async fn lsof_loop(tx: EventTx, interval: Duration, nettop: NettopProblem) -> an
     }
 }
 
+fn nettop_command(interval: Duration) -> Command {
+    let secs = interval.as_secs().max(1).to_string();
+    let mut c = Command::new("/usr/bin/nettop");
+    c.args([
+        "-P",
+        "-d",
+        "-L",
+        "0",
+        "-s",
+        &secs,
+        "-J",
+        "bytes_in,bytes_out",
+        "-x",
+    ])
+    // Keep its input open (the Child holds the other end). A launchd daemon's
+    // own stdin is /dev/null, and nettop re-reads an input that has ended in
+    // a busy loop: a whole CPU core, all the time.
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+    c
+}
+
 async fn nettop_loop(
     tx: EventTx,
     interval: Duration,
     problem: NettopProblem,
 ) -> anyhow::Result<()> {
-    let secs = interval.as_secs().max(1).to_string();
-    let mut child = Command::new("/usr/bin/nettop")
-        .args([
-            "-P",
-            "-d",
-            "-L",
-            "0",
-            "-s",
-            &secs,
-            "-J",
-            "bytes_in,bytes_out",
-            "-x",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
+    let mut child = nettop_command(interval).spawn()?;
     let stdout = child
         .stdout
         .take()
@@ -322,6 +330,23 @@ impl Sensor for NetPollSensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// nettop once used a whole core when run as a background service.
+    #[tokio::test]
+    async fn nettop_does_not_spin() {
+        let child = nettop_command(Duration::from_secs(2)).spawn().unwrap();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let pid = child.id().expect("still running").to_string();
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "time=", "-p", &pid])
+            .output()
+            .unwrap();
+        // "0:00.08": minutes, then seconds
+        let time = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let (min, sec) = time.rsplit_once(':').expect("still running");
+        let used = min.parse::<f64>().unwrap() * 60.0 + sec.parse::<f64>().unwrap();
+        assert!(used < 2.0, "nettop used {used} s of CPU in 4 s");
+    }
 
     #[test]
     fn parses_lsof_records() {

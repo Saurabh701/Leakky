@@ -6,6 +6,7 @@ mod cleanup;
 mod config;
 mod dashboard;
 mod doctor;
+mod export;
 mod health;
 mod hostnames;
 mod notify;
@@ -109,6 +110,28 @@ enum Cmd {
         /// Hide findings below this severity
         #[arg(long, value_enum, default_value_t = MinSeverity::Low)]
         min_severity: MinSeverity,
+    },
+    /// Write a scrubbed trace for a bug report to stdout (replay can run it)
+    ///
+    /// Give a recorded file (e.g. the `--sample-raw` capture) or --alert ID
+    /// for a dashboard alert's evidence. Redirect it to a file and read it
+    /// before sharing: `sudo leakky export --alert 12 > trace.ndjson`
+    Export {
+        /// A file `replay` accepts: Leakky events or raw eslogger lines
+        #[arg(required_unless_present = "alert", conflicts_with = "alert")]
+        file: Option<PathBuf>,
+        /// Export the stored evidence of this alert (the number in the
+        /// dashboard's alert link; the database is root-only, so use sudo)
+        #[arg(long, value_name = "ID")]
+        alert: Option<i64>,
+        #[arg(long, default_value = lk_store::DEFAULT_DB_PATH)]
+        db: PathBuf,
+        /// Keep file and folder names in home folders as recorded
+        #[arg(long)]
+        keep_paths: bool,
+        /// Keep website names and IP addresses as recorded
+        #[arg(long)]
+        keep_network: bool,
     },
     /// Rule maintenance
     Rules {
@@ -246,6 +269,21 @@ async fn main() -> ExitCode {
         Cmd::Rules {
             cmd: RulesCmd::Check,
         } => rules_check(rules),
+        Cmd::Export {
+            file,
+            alert,
+            db,
+            keep_paths,
+            keep_network,
+        } => export::run(export::Options {
+            input: match (&file, alert) {
+                (_, Some(id)) => export::Input::Alert { db: &db, id },
+                (Some(f), None) => export::Input::File(f),
+                (None, None) => unreachable!("clap requires FILE or --alert"),
+            },
+            keep_paths,
+            keep_network,
+        }),
         Cmd::Replay {
             file,
             db,

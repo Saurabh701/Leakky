@@ -19,7 +19,7 @@ catch everything. See [what it can't do](#what-it-cant-do).
 
 [Quick start](#quick-start) · [How it works](#how-it-works) · [FAQ](#faq) · [Self-protection](#how-leakky-protects-itself) · [Limits](#what-it-cant-do) · [Roadmap](#roadmap)
 
-![Leakky dashboard showing an alert: a fictional editor extension read an SSH key and uploaded it](docs/images/dashboard.png)
+![Leakky dashboard: a list of alerts, and one drawn as steps: a fictional editor extension read an SSH key, then sent 3.3 KB to a website](docs/images/dashboard.png)
 
 *The dashboard replaying a bundled test scenario. `evil-pub.helpful-theme` is a fictional extension.*
 
@@ -63,14 +63,13 @@ key and uploads it. Leakky credits it to that specific extension, not just "VS C
 
 In the dashboard the same alert reads:
 
-> **ACT NOW** · **A secret was read, then sent somewhere new on the internet** · evil-pub.helpful-theme · add-on for VS Code
+> **Act now** · **A secret was read, then sent somewhere new on the internet** · evil-pub.helpful-theme · add-on for VS Code
 >
-> **What happened**
-> `helper` read your SSH key, which logs you in to servers and GitHub (`~/.ssh/id_ed25519`) → *+1 s* connected to `collector.helpful-theme.dev` → *+3 s* sent 3.3 KB
+> **evil-pub.helpful-theme** → read → **Your SSH key** (`~/.ssh/id_ed25519`) → sent 3.3 KB to, 1 s later → **A website** (`collector.helpful-theme.dev`)
 >
 > **Why this could matter:** A sensitive file was read and, seconds later, the same program sent data to a server it had never contacted before. This is the classic pattern of data theft.
 >
-> **It's usually fine if:** you asked a tool or AI assistant to upload something (for example publishing your project).
+> **It's usually fine if:** You asked a tool or AI assistant to upload something (for example publishing your project).
 >
 > **Did you expect this?** `Yes, I expected it` · `It's normal for evil-pub.helpful-theme…` · `No / not sure`
 
@@ -91,7 +90,7 @@ Secrets that appear in command lines are replaced with `[REDACTED]` before anyth
 | 🧭 **Attribution** | Process tree plus the "responsible" process, extension and MCP-server pinning, with confidence levels. Each step names the **app** you'd recognise ("Google Chrome", not its helper process) |
 | 🌐 **Website names** | Destinations are shown as names like `github.com`, learned locally from the Mac's own DNS answers and from the name an app sends when opening a secure connection. Leakky never sends a lookup of its own |
 | 📈 **Learning** | Per-program baselines over the first 7 days; new behaviour after that is pointed out |
-| 🖥️ **Dashboard** | Local web page with plain-language alerts, dismiss/mute with expiry, and an append-only change history |
+| 🖥️ **Dashboard** | Local web page that says first whether anything needs you, then draws each alert as steps (app → SSH key → website). See what each app did and a day-by-day timeline, dismiss or mute with expiry, and check an append-only change history. Light and dark, with a button that blurs private details for screenshots |
 | 🔔 **Notifications** | A desktop notification for each new **Act now** alert, even with the dashboard closed (`--notify high` adds Check soon, `--notify off` turns them off). Never for repeats or muted alerts, at most 3 per 10 minutes, and no file paths, since notifications can show on the lock screen |
 
 That's 40 YAML rules (with 104 built-in tests), 5 multi-step sequence detections, and
@@ -117,7 +116,30 @@ cd Leakky
 sudo leakky ui
 ```
 
-Try it first without installing anything (no root needed):
+### With the Mac app
+
+The same monitor, plus a menu bar icon and a window, so you don't need Terminal afterwards.
+Apple silicon only, and there's no ready-made download yet: you build the installer yourself
+(it also needs Apple's Command Line Tools, `xcode-select --install`).
+
+```sh
+macos/build-pkg.sh      # prints where it put Leakky-<version>.pkg; open that file
+```
+
+1. Go through the installer. It asks for your password and opens Leakky at the end. The package
+   isn't signed, so on any Mac that *downloads* it, macOS blocks it until you allow it in System
+   Settings → Privacy & Security.
+2. Choose **Sign in…** and enter your Mac password. macOS asks for it; Leakky never sees it.
+3. Follow the **Full Disk Access** steps on the page. After every update, switch that access off
+   and on again: macOS ties it to the exact build.
+
+You sign in again after each restart, and at least every 7 days. Until you do, the menu bar says
+"Sign in to see alerts"; the monitoring and the desktop notifications work without it. To remove
+everything, use **Leakky → Uninstall Leakky…**; your alerts are kept unless you tick the box.
+
+### Without installing
+
+Try it without installing anything (no root needed):
 
 ```sh
 cargo run -p leakky -- replay fixtures/sample.ndjson            # every bundled scenario
@@ -185,6 +207,7 @@ what makes `replay` and the tests deterministic. Design details are in
 | `leakky doctor` | Check what this Mac is missing |
 | `leakky replay FILE` | Run the engine over recorded events (`--json`, `--db`, `--min-severity`) |
 | `leakky ui --serve --db FILE` | Browse a database without the daemon |
+| `leakky export FILE` / `--alert ID` | Write a scrubbed trace for a bug report to stdout (`--keep-paths`, `--keep-network`) |
 | `leakky rules check` | Validate rules and run their built-in tests |
 | `leakky run` | The daemon itself (`--notify`, `--all-users`, `--no-ui`, `--ui-port`, `--sample-raw`) |
 
@@ -197,7 +220,7 @@ root too. There's no supported way to get this activity without root on macOS.
 
 **Why should I trust a root tool to watch my other tools?**
 You shouldn't trust it blindly, and that's a fair concern. Here's what you can check:
-- It's open source and small (about 12k lines of Rust).
+- It's open source and small (about 16k lines of Rust, tests included).
 - You build it yourself, and the build uses the exact dependency versions in `Cargo.lock`.
 - It makes no network connections of its own, and includes no HTTP client. (Building it
   downloads its Rust dependencies, pinned in `Cargo.lock`.)
@@ -225,9 +248,11 @@ everything an arbitrary app might do.
 There is no independent or real-malware evaluation yet.
 
 **What does it cost my Mac?**
-On my 8 GB MacBook (Apple silicon), during a ~6-minute sample of normal use:
-- about 35 MB of memory in total across Leakky, its dashboard and the `eslogger`/`nettop` helpers;
-- about 3% of one CPU core.
+On my 8 GB MacBook (Apple silicon), in two samples of under a minute while the Mac was busy:
+- about 45 MB of memory in total across Leakky, its dashboard, the Mac app and the helpers
+  (`eslogger`, `nettop`, `tcpdump`);
+- about 15% and 26% of one CPU core, most of it Apple's `eslogger`. It follows how much the Mac
+  is doing: an earlier 6-minute sample of light use came to about 3%.
 
 Leakky checks everything but **only stores what it flagged**: activity that raised nothing is
 never written to disk. The more serious a finding, the longer it's kept: learning notes for
@@ -248,6 +273,26 @@ not of the whole monitor.
 A little. For its first 7 days Leakky learns what each program normally does; those notes are
 kept out of the main alert list. Expect a few real alerts that turn out to be expected
 behaviour: dismiss them, or mark them "normal for this app".
+
+**How do I report a bug without sharing my data?**
+`leakky export` writes a scrubbed trace that `leakky replay` runs, so a maintainer can see the
+same alerts without seeing your Mac:
+
+```sh
+sudo leakky export --alert 12 > trace.ndjson             # the evidence behind dashboard alert 12
+sudo leakky run --sample-raw                              # or record 30 s of activity, then:
+sudo leakky export "/Library/Application Support/Leakky/eslogger-sample.ndjson" > trace.ndjson
+```
+
+It replaces tokens, your user and Mac names, email addresses, website names and IP addresses
+(consistently, so the same server stays the same server), and the names of your own files and
+folders. It keeps what detection needs: dot-folders like `~/.ssh`, `~/Library`, the standard
+folders, extensions and `node_modules` packages. Paths inside commands are treated the same way,
+but web address paths (`https://…/this-part`) are kept. Times are shifted to start at 2025-01-01. It
+runs locally, writes only to stdout, and finally checks that no known user, Mac or website name
+is left. **Read the file before you share it**: it can't know every private word (a project
+name inside a command, for example). An alert's evidence holds only the steps Leakky stored,
+so a multi-step alert may need a recording to reproduce fully.
 
 ## How Leakky protects itself
 
@@ -295,7 +340,7 @@ much as what it detects. These are the controls it has (described, not audited):
   (under about 2 seconds) can be missed.
 - **Its view depends on `eslogger`.** A macOS update could change it. Leakky shows a "partly
   blind" warning when it can't read the feed, rather than a false all-clear.
-- **No signed releases yet.** You build from source, and Full Disk Access must be re-granted
+- **No signed releases yet.** You build from source (the Mac app: Apple silicon only), and Full Disk Access must be re-granted
   after each update.
 
 ## Project structure
@@ -366,13 +411,19 @@ A rule looks like this:
 ```sh
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked                        # 125 tests (plus 104 rule tests), no root needed
+cargo test --locked                        # 133 tests (plus 104 rule tests), no root needed
 cargo run -p leakky -- rules check         # rules and their inline tests
+node crates/leakky/tests/ui/check.mjs      # dashboard, in headless Chrome (Node 22+; build first)
 ```
 
 The tests include fuzz-style tests for the eslogger, `lsof` and `nettop` parsers, a property
 test that token-shaped secrets don't survive redaction, an end-to-end test of the unprivileged
 dashboard, and a check that no real machine data is in the repo. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## Credits
+
+The dashboard's design was inspired by [lookout](https://github.com/TheRohit/lookout), a network
+dashboard for OpenWrt routers by Rohit Meshram. No code was copied from it.
 
 ## License
 

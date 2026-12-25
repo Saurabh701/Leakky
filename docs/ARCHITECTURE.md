@@ -314,11 +314,23 @@ args redaction (regex for common token shapes: `ghp_`, `sk-`, `AKIA`, JWTs,
   5 min) with `ok` / `degraded` and a reason (e.g. >5 % of eslogger records unreadable).
   Silence for 3× the interval, or a dead sensor task, also counts. Any of these shows
   "Leakky is partly blind" instead of an all-clear.
-- Read-only API (v1): `/api/alerts`, `/api/actors`, `/api/actors/:id/timeline`,
-  `/api/events?filter=`, `/api/health`, `/api/stream` (SSE).
-- Views: **Alerts** · **Actors** (apps / extensions / agents / MCP servers, sorted by
-  risk) · **Actor profile** (timeline, endpoints, files, children, permissions) ·
-  **Permissions** (TCC matrix) · **Persistence** · **Sensor health**.
+- Read-only API: `/api/health`, `/api/rules`, `/api/summary`, `/api/timeline`, `/api/alerts`,
+  `/api/alerts/{id}`, `/api/actors`, `/api/kinds`, `/api/notes`, `/api/events`,
+  `/api/events/{id}`, `/api/audit`. The only writes are alert status changes.
+- Pages (each has its own `#/…` address): **Home** (one answer: does anything need you?) ·
+  **Alerts** (list beside the chosen alert's story and step picture; To check, Muted, Done) ·
+  **Apps** (what each program did) · **Activity** (day by day; charts and the full log under
+  Technical details) · **Settings** (theme, privacy blur, sensor health, change history).
+- The UI is plain HTML, CSS and scripts embedded in the binary (`crates/leakky/ui/`), with no
+  build step. Names, paths and commands come from programs we don't trust, so the scripts only
+  ever set text, never HTML; a test enforces it.
+- Home never says "All quiet" while a sensor is failing or the daemon isn't answering, and open
+  alerts stay listed however old they are.
+- Step pictures are drawn only when the program shown is the one that acted. Changes noticed by
+  comparing settings (add-ons, permissions, some startup items) are credited to whoever reported
+  them, so they stay sentences.
+- "Hide private details" blurs text on the page for screenshots. It isn't a security control.
+- `crates/leakky/tests/ui/` checks every page in a real browser against the bundled scenarios.
 
 Notifications (`notify.rs`): `osascript` run as the console user (`launchctl asuser` +
 `sudo -u`), since a root process can't post to the user's Notification Centre;
@@ -404,13 +416,41 @@ launchd (system domain)
   FIFOs and files over 64 MB, and nettop lines are parsed from the right (process
   names may contain commas).
 
+- Log: launchd appends the daemon's output to `/Library/Logs/Leakky/leakky.log`. Once a minute the
+  daemon empties it if it's over 10 MB, keeping the last 1 MB as `leakky.log.1`. It only does so
+  when its own error output is that very file.
+
+### 9.1 The Mac app and installer (`macos/`)
+
+`Leakky.app` (Swift, AppKit, WKWebView) is a menu bar icon and a window around the dashboard. It
+runs as the user, has no special rights and is not a sensor: quitting it stops nothing.
+
+- **Is it really Leakky's page?** Another program could take the port while the dashboard is down.
+  Before loading the page, and before every refresh, the app checks that all listeners on the port
+  run as `_leakky` (`netstat` + `proc_pidinfo`). In the app the page never refreshes on a timer of
+  its own; the app calls `appTick()` after the check (every 5 s, or 30 s with the window closed).
+  Clicks in between aren't checked, so an impostor could get requests for up to about 5 s while the
+  window is open (30 s closed).
+- **Old news.** With no answer for 90 s the menu bar says so instead of repeating the last status.
+- **Admin rights.** Four fixed commands run through macOS's own password prompt: sign in, start,
+  uninstall, uninstall and delete data. Nothing from the page or user goes into them, and the app
+  refuses a file that anyone but root could change. The app clears its environment at launch, and
+  every root script starts with `bash -p`, so `BASH_ENV` can't bring in other code.
+- **Page → app** messages are names only: sign in, open Full Disk Access settings, show `leakky` in
+  Finder. Navigation away from the dashboard is refused.
+- **Sessions** live in the dashboard's memory, so a restart signs everyone out. They aren't saved
+  on the server side: that would be one more thing to steal.
+- **Installer.** `build-pkg.sh` makes one unsigned `.pkg` of two parts: the monitor
+  (`/usr/local/libexec/leakky`, set up by `pkg/scripts/`) and the app.
+- Tests: `macos/test.sh` (a self-checking build of the app), `macos/test-scripts.sh`.
+
 ---
 
 ## 10. v2 — signed app (later)
 
 | Piece | Tech | Replaces |
 |---|---|---|
-| `Leakky.app` (menu bar) | SwiftUI | osascript notifications, web-UI launcher |
+| `Leakky.app` (exists, see 9.1; signed) | AppKit | osascript notifications |
 | `LeakkyES.systemextension` | EndpointSecurity.framework, `es_mute_path` inverted to sensitive paths, AUTH events available for future blocking | `eslogger` subprocess |
 | `LeakkyNE.systemextension` | `NEFilterDataProvider` (filter-only, `.allow` everything in v2 = monitor mode) | nettop/lsof polling |
 | Core | same Rust daemon, now a launchd daemon inside the app bundle | — |
@@ -432,6 +472,15 @@ Network Extension entitlement, notarization.
   (read a decoy `~/.ssh/id_decoy`, `curl` to `example.com`, drop a LaunchAgent in a temp
   label) — used as an end-to-end smoke test.
 - **Perf**: replay a recorded `xcodebuild` / `npm install` firehose and assert CPU/RSS.
+- **Bug-report traces**: `leakky export` (`crates/leakky/src/export.rs`) turns a recording
+  or an alert's stored evidence into `Event` NDJSON that `replay` runs. It scrubs every
+  string generically (walking the serialized event, so new fields are covered): storage
+  redaction, user/full/Mac names, emails, website names and IPs (consistent mapping;
+  IPv4 keeps its /24 so baselines behave the same), personal path components under
+  `/Users/*`, `~/` and `/Volumes/*` and in relative paths within commands (dot-folders, `Library`, standard folders, `node_modules` contents kept,
+  since rules and attribution depend on them), and timestamps rebased to 2025-01-01.
+  Output is stdout only, so a root run writes no file. A test checks that the exported
+  fixture replays to the same (rule, actor) findings.
 
 ---
 

@@ -13,14 +13,17 @@ const LEVEL = {
   info: { word: "Learning", meaning: "Leakky noting what's normal for a program. Nothing to do." },
 };
 const RANGES = [
-  ["5m", 5 * 60e3, "the last 5 minutes"],
-  ["15m", 15 * 60e3, "the last 15 minutes"],
-  ["1h", 3600e3, "the last hour"],
-  ["6h", 6 * 3600e3, "the last 6 hours"],
-  ["24h", 24 * 3600e3, "the last 24 hours"],
-  ["7d", 7 * 86400e3, "the last 7 days"],
+  ["5 min", 5 * 60e3, "the last 5 minutes"],
+  ["15 min", 15 * 60e3, "the last 15 minutes"],
+  ["1 hour", 3600e3, "the last hour"],
+  ["6 hours", 6 * 3600e3, "the last 6 hours"],
+  ["24 hours", 24 * 3600e3, "the last 24 hours"],
+  ["7 days", 7 * 86400e3, "the last 7 days"],
 ];
 const REFRESH_MS = 5000;
+/** Open alerts stay listed however old they are: an unanswered one must not
+ *  quietly drop off Home because time passed. */
+const ALERT_RANGE = 10 * 365 * 86400e3;
 
 const state = {
   range: 24 * 3600e3,
@@ -32,15 +35,20 @@ const state = {
   mode: null,
   rules: {},
   rawLoaded: false,
-  expanded: new Set(),
-  autoOpened: false,
-  olderOpen: false,
+  alertTab: "open",
+  storySig: "",
+  apps: null, // the Apps page's list
+  appEvents: new Map(), // actor key → its recent flagged events
+  tl: null, // Activity's day-by-day events, newest first
+  tlMore: false,
   newIds: new Set(),
   knownIds: new Set(),
   firstLoadDone: false,
   seenMaxAtLoad: lsGet("lk.seenMax", 0),
   maxId: 0,
   notify: lsGet("lk.notify", false),
+  data: null,
+  painted: "",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -312,7 +320,7 @@ const PATH_WORDS = [
   [/^~\/\.claude\/\.credentials|^~\/\.codex\/auth|^~\/\.gemini\/oauth|github-copilot\/(hosts|apps)/, "your AI assistant's login"],
   [/Keychains\//, "your Keychain, where your Mac keeps saved passwords"],
   [/\/(Cookies|Login Data|Web Data|cookies\.sqlite|logins\.json|key4\.db)$/, "your browser's saved logins and cookies"],
-  [/LaunchAgents\/|LaunchDaemons\//, "the list of programs that start automatically"],
+  [/LaunchAgents\/|LaunchDaemons\//, "an item in the list of programs that start automatically"],
   [/^~\/\.(zshrc|zprofile|zshenv|zlogin|bashrc|bash_profile|profile)$/, "your Terminal's startup file, which runs every time you open Terminal"],
   [/authorized_keys$/, "the list of keys allowed to log in to this Mac"],
   [/(^|\/)\.env(\.[\w-]+)?$/, "a project's secrets file"],
@@ -395,11 +403,12 @@ async function send(path, body) {
 }
 
 let toastTimer;
-function toast(message, undo) {
+function toast(message, undo, button) {
   const t = $("toast");
   t.replaceChildren(
     h("span", { text: message }),
-    undo ? h("button", { type: "button", className: "link", text: "Undo", onclick: async () => { t.hidden = true; await undo(); } }) : null,
+    ...(undo ? [h("button", { type: "button", className: "link", text: "Undo", onclick: async () => { t.hidden = true; await undo(); } })] : []),
+    ...(button ? [button] : []),
   );
   t.hidden = false;
   clearTimeout(toastTimer);
@@ -411,16 +420,21 @@ function toast(message, undo) {
 async function setStatus(ids, status, message, prev, days) {
   try {
     const res = await send("/api/alerts/status", days == null ? { ids, status } : { ids, status, days });
+    // The alert has left this tab, so stop pointing at it.
+    if (route().page === "alerts" && ids.includes(route().id)) history.replaceState(null, "", "#/alerts");
     toast(message, prev ? () => setStatus(res.changed, prev, "Restored.", null) : null);
   } catch (e) {
-    toast(
+    if (APP && (e instanceof SignedOut || e instanceof NeedsFreshSignin))
+      toast(e instanceof SignedOut ? "You're signed out." : "Muting needs your password, so other programs can't silence alerts. Then choose mute again.",
+        null, appButton("Enter password…", "sign-in"));
+    else toast(
       e instanceof SignedOut ? "Signed out: run `sudo leakky ui` again."
         : e instanceof NeedsFreshSignin ? "To mute, sign in again first: run `sudo leakky ui` and mute from the tab it opens. This stops a program that copied your browser's saved sign-in from silencing alerts."
         : "Couldn't save that change.",
       null);
   }
   closeDrawer();
-  await refresh();
+  await refresh(true);
 }
 
 const MUTE_CHOICES = [["1 day", 1], ["7 days", 7], ["30 days", 30], ["No end date", 0]];
@@ -459,16 +473,60 @@ function actionButtons(a) {
   ];
 }
 
+async function signInWith(nonce) {
+  const r = await fetch("/api/session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ nonce }),
+  });
+  if (r.ok) setSession((await r.json()).session);
+  return r.ok;
+}
+
 async function signInFromHash() {
   const m = location.hash.match(/nonce=([0-9a-f]+)/);
   if (!m) return;
   history.replaceState(null, "", location.pathname);
-  const r = await fetch("/api/session", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ nonce: m[1] }),
-  });
-  if (r.ok) setSession((await r.json()).session);
+  await signInWith(m[1]);
+}
+
+// ---------------------------------------------------------------------------
+// The Mac app (macos/): the same page in its own window. The page can only
+// ask it for the actions named here; the app decides whether to do them.
+// ---------------------------------------------------------------------------
+
+const APP = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.leakky;
+const appButton = (text, action, primary) =>
+  h("button", { type: "button", className: primary ? "btn primary" : "btn", text, onclick: () => APP.postMessage(action) });
+
+/** Called by the app after the password prompt. */
+async function appSignIn(nonce) {
+  const ok = await signInWith(nonce);
+  if (ok) $("toast").hidden = true;
+  await refresh(true);
+  return ok;
+}
+
+/** The app calls this after checking that this page's server is really
+ *  Leakky. In the app nothing else refreshes on a timer. */
+async function appTick() {
+  if ($("signin").hidden && !(state.data && state.mode !== "live")) await refresh();
+  return appStatus();
+}
+
+/** What the menu bar shows. Never claims more than Home does. */
+function appStatus() {
+  if (!$("signin").hidden) return { state: "signed-out", title: "Signed out", urgent: false };
+  if (!state.data) return { state: "offline", title: "Leakky isn't answering", urgent: false };
+  // A request that hangs isn't an error, but its old answer isn't news either.
+  if (state.mode === "live" && Date.now() - state.lastOk > 90e3) return { state: "offline", title: "No recent news from Leakky", urgent: false };
+  const d = state.data;
+  const s = homeStatus(d);
+  return {
+    state: d.offline ? "offline" : d.blind.length ? "partial" : "ok",
+    title: s.title,
+    urgent: d.attention.some((a) => a.severity === "critical"),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -495,7 +553,7 @@ function renderRanges() {
 function renderLive(health) {
   const el = $("live");
   const fresh = Date.now() - state.lastOk < REFRESH_MS * 3;
-  el.className = `live ${fresh ? "on" : "stale"}`;
+  el.className = `live ${health.mode === "viewer" ? "" : fresh ? "on" : "stale"}`;
   let text;
   if (health.mode === "viewer") text = `Viewing a saved recording (up to ${full(health.now)})`;
   else if (!fresh) text = "Reconnecting…";
@@ -541,11 +599,35 @@ function renderBlind(blind) {
   const el = $("blind");
   el.hidden = !blind.length;
   if (!blind.length) return;
+  if (state.data.health.stats.needs_access) {
+    el.replaceChildren(
+      h("div", { className: "v-icon", "aria-hidden": "true", text: "!" }),
+      h("div", {},
+        h("h2", { text: "One step left: let Leakky see file activity" }),
+        h("p", { text: "macOS only allows this if you switch on Full Disk Access for leakky. Until then Leakky can't notice programs reading your files." }),
+        h("ol", {},
+          h("li", { text: "Open System Settings → Privacy & Security → Full Disk Access." }),
+          h("li", {}, APP ? "If leakky isn't in the list, show it in Finder and drag it in. " : "If leakky isn't in the list, click +, press ⌘⇧G and paste ", APP ? null : h("code", { text: "/usr/local/libexec/leakky/leakky" })),
+          h("li", { text: "Switch leakky on. If it already is, switch it off and on again: an update needs that." })),
+        APP ? h("div", { className: "bulk" }, appButton("Open System Settings", "open-access", true), appButton("Show leakky in Finder", "reveal")) : null,
+        h("p", { className: "muted small", text: "This message goes away by itself within a minute." })),
+    );
+    return;
+  }
+  if (state.data.health.stats.access_starting && blind.every((s) => s.name === "es")) {
+    el.replaceChildren(
+      h("div", { className: "v-icon", "aria-hidden": "true", text: "…" }),
+      h("div", {},
+        h("h2", { text: "File monitoring is starting" }),
+        h("p", { text: "Full Disk Access is on. Until file monitoring has started, usually within a minute, Leakky can't notice programs reading your files. You don't need to do anything." })),
+    );
+    return;
+  }
   el.replaceChildren(
     h("div", { className: "v-icon", "aria-hidden": "true", text: "!" }),
     h("div", {},
       h("h2", { text: "Leakky is partly blind" }),
-      h("p", { text: "Some of what it watches isn't being checked right now, so “nothing found” below may be wrong for these:" }),
+      h("p", { text: "Some of what it watches isn't being checked right now, so Leakky may miss things here:" }),
       h("ul", {}, ...blind.map((s) =>
         h("li", {},
           h("strong", { text: s.covers }),
@@ -555,44 +637,6 @@ function renderBlind(blind) {
       h("p", { className: "muted small", text: blindHint(blind) })),
   );
 }
-
-function renderVerdict(sum, attention, startedAt, blind, mutedCount, checked) {
-  // Only flagged activity is stored, so the stored count isn't "how much was
-  // checked"; the live daemon's own counter is.
-  const checkedNote = checked ? `Since it started, Leakky checked ${fmtN.format(checked)} actions on this Mac` : "Leakky checked this Mac's activity";
-  const current = startedAt ? attention.filter((a) => a.last_ts >= startedAt) : attention;
-  const older = attention.length - current.length;
-  const n = current.length;
-  const worst = n ? current[0].severity : null;
-  const since = sum.first_event ? `Recording since ${full(sum.first_event)}.` : "";
-  const olderNote = older ? ` ${older} older ${older === 1 ? "item" : "items"} from before Leakky last started ${older === 1 ? "is" : "are"} still open below.` : "";
-  let title, body;
-  let next = "";
-  if (!n && blind.length) {
-    title = "Nothing found so far, but Leakky isn't seeing everything";
-    body = `${checkedNote}, and nothing looked wrong. Part of it isn't working right now (see above), so treat this as incomplete.${olderNote}`;
-  } else if (!n) {
-    title = "Nothing needs your attention";
-    next = "You don't need to do anything. Leave this page open (or turn on “Notify me”) and Leakky will tell you if something comes up.";
-    body = `${checkedNote}. Nothing new looked like a leak, a stolen credential, or something setting itself up to run in the background.${olderNote}`;
-  } else {
-    const top = current[0];
-    const ex = explain(top.rule_id);
-    title = n === 1 ? "1 thing needs a look" : `${n} things need a look`;
-    body = `Most important: “${ex.title || top.title}” by ${who(top.actor_key).name}.${olderNote}`;
-    next = "Open it below: it explains in plain words what happened and what to do. Most turn out to be things you or your tools did on purpose.";
-  }
-  const mutedNote = mutedCount ? ` ${mutedCount} muted ${mutedCount === 1 ? "alert is" : "alerts are"} hidden (see Muted below).` : "";
-  $("verdict").className = `verdict ${worst ? `s-${worst}` : blind.length ? "partial" : "ok"}`;
-  $("verdict").replaceChildren(
-    h("div", { className: "v-icon", "aria-hidden": "true", text: worst || blind.length ? "!" : "✓" }),
-    h("div", {}, h("h1", { text: title }), h("p", { text: body }),
-      next ? h("p", { className: "next", text: next }) : null,
-      since || mutedNote ? h("p", { className: "muted small", text: `${since}${mutedNote}` }) : null),
-  );
-}
-
-const cardSentences = new Map(); // alert id → plain sentence (filled lazily)
 
 /** Numbered story for a sequence finding: each step with time, process and
  *  who started it. */
@@ -644,7 +688,7 @@ async function copyText(text) {
 }
 
 /** "Did you expect this?" with three plain answers. */
-function decide(a, whatEl) {
+function decide(a, whatText) {
   const ex = explain(a.rule_id);
   const unsure = h("div", { className: "unsure", hidden: "hidden" },
     h("p", {}, h("strong", { text: "Don't panic. " }),
@@ -652,105 +696,13 @@ function decide(a, whatEl) {
     h("ol", {},
       ex.advice ? h("li", { text: ex.advice }) : null,
       h("li", {}, "Not sure what this means? Send the details to someone who can help (your IT team or a developer friend). ",
-        h("button", { type: "button", className: "btn", text: "Copy details", onclick: () => copyText(helpText(a, whatEl && whatEl.textContent)) })),
+        h("button", { type: "button", className: "btn", text: "Copy details", onclick: () => copyText(helpText(a, whatText)) })),
       h("li", { text: "Leave this alert here until it's sorted out. Afterwards, click “Yes, I expected it” to hide it." })));
   const box = h("div", { className: "decide" },
     h("span", { className: "label", text: "Did you expect this?" }),
     ...actionButtons(a),
     h("button", { type: "button", className: "btn", text: "No / not sure", onclick: () => { unsure.hidden = !unsure.hidden; } }));
   return [box, unsure];
-}
-
-/** Per-viewer conveniences in localStorage (may be unavailable: private
- *  windows, blocked storage). Never needed for correctness. */
-function lsGet(k, d) {
-  try {
-    const v = localStorage.getItem(k);
-    return v == null ? d : JSON.parse(v);
-  } catch (_) {
-    return d;
-  }
-}
-function lsSet(k, v) {
-  try {
-    localStorage.setItem(k, JSON.stringify(v));
-  } catch (_) {
-    /* ignore */
-  }
-}
-
-/** The expanded part of an attention row: what happened, why, what to do. */
-function alertBody(a, now, byEl) {
-  const ex = explain(a.rule_id);
-  const steps = Array.isArray(a.last_steps) ? a.last_steps : [];
-  const what = steps.length > 1
-    ? stepsList(steps, a.actor_key)
-    : h("p", { className: "what", text: cardSentences.get(a.id) || a.last_detail || "" });
-  const times =
-    a.count === 1
-      ? `Happened once, ${ago(a.last_ts, now)}`
-      : `Happened ${a.count} times, last ${ago(a.last_ts, now)} (first ${ago(a.first_ts, now)})`;
-  // Single-event items: plain sentence and "started by" from the event.
-  if (steps.length <= 1 && a.last_event_id && !cardSentences.has(a.id)) {
-    api(`/api/events/${a.last_event_id}`)
-      .then((d) => {
-        if (!d) return;
-        const s = sentence(d.event.event);
-        if (s) {
-          cardSentences.set(a.id, s);
-          what.textContent = s;
-        }
-        const by = startedBy(d.event.chain, a.actor_key);
-        if (by && byEl) byEl.textContent = ` · started by ${by}`;
-      })
-      .catch(() => {});
-  }
-  const qa = (q, ...content) => h("div", { className: "qa" }, h("h4", { className: "q", text: q }), ...content);
-  return h("div", { className: "arow-b" },
-    qa("What happened", what,
-      h("p", { className: "muted small", text: times, title: `${full(a.first_ts)} – ${full(a.last_ts)}` })),
-    ex.why ? qa("Why this could matter", h("p", { text: ex.why })) : null,
-    ex.harmless ? qa("It's usually fine if", h("p", { text: ex.harmless })) : null,
-    a.last_confidence && a.last_confidence !== "high"
-      ? h("p", { className: "warn small", text: "Leakky can't tell exactly which add-on did this: they all run inside the code editor." })
-      : null,
-    ...decide(a, what),
-    h("div", { className: "a-foot" },
-      h("button", { type: "button", className: "link", text: "Technical details", onclick: () => openAlert(a.id) })));
-}
-
-/** One line per alert; click to expand the explanation. */
-function alertRow(a, now) {
-  const ex = explain(a.rule_id);
-  const w = who(a.actor_key);
-  const steps = Array.isArray(a.last_steps) ? a.last_steps : [];
-  const by = steps.length ? startedBy(((steps[0].attribution && steps[0].attribution.chain) || []).map(actorKey), a.actor_key) : null;
-  const byEl = h("span", { className: "muted", text: by ? ` · started by ${by}` : "" });
-  const open = state.expanded.has(a.id);
-  const isNew = state.newIds.has(a.id);
-  const row = h("div", { className: `arow s-${a.severity}${open ? " open" : ""}` });
-  const head = h("button", {
-    type: "button",
-    className: "arow-h",
-    "aria-expanded": open ? "true" : "false",
-    onclick: () => {
-      if (state.expanded.has(a.id)) state.expanded.delete(a.id);
-      else state.expanded.add(a.id);
-      const nowOpen = state.expanded.has(a.id);
-      row.classList.toggle("open", nowOpen);
-      head.setAttribute("aria-expanded", nowOpen ? "true" : "false");
-      if (nowOpen && !row.querySelector(".arow-b")) row.append(alertBody(a, now, byEl));
-    },
-  },
-    badge(a.severity),
-    h("span", { className: "t" }, h("strong", { text: ex.title || a.title }), isNew ? h("span", { className: "new", text: "New" }) : null),
-    h("span", { className: "p" }, h("span", { text: w.name }), h("span", { className: "muted", text: w.kind ? ` · ${w.kind}` : "" }), byEl),
-    h("span", { className: "m", text: `${a.count > 1 ? `${fmtN.format(a.count)}× · ` : ""}${ago(a.last_ts, now)}`, title: full(a.last_ts) }),
-    h("span", { className: "chev", "aria-hidden": "true", text: "›" }),
-  );
-  row.append(head);
-  if (open) row.append(alertBody(a, now, byEl));
-  return row;
 }
 
 function renderBulk(attention) {
@@ -773,27 +725,6 @@ function renderBulk(attention) {
   box.replaceChildren(h("button", { type: "button", className: "btn", text: `Dismiss all ${attention.length}…`, onclick: ask }));
 }
 
-function renderMuted(muted, now) {
-  $("muted-n").textContent = muted.length ? `${muted.length}` : "none";
-  if (!muted.length) {
-    $("muted").replaceChildren(h("div", { className: "empty", text: "Nothing muted." }));
-    return;
-  }
-  $("muted").replaceChildren(
-    ...muted.map((a) => {
-      const ex = explain(a.rule_id);
-      const w = who(a.actor_key);
-      return h("div", { className: "note" },
-        badge(a.severity),
-        h("div", { className: "note-body" },
-          h("div", {}, h("strong", { text: ex.title || a.title }), h("span", { className: "muted", text: ` · ${w.name}` })),
-          h("div", { className: "muted small", text: `${a.count}× in total, last ${ago(a.last_ts, now)} · ${a.muted_until ? `muted until ${full(a.muted_until)}` : "muted with no end date"}` })),
-        h("button", { type: "button", className: "btn", text: "Unmute", onclick: () => unmute(a) }),
-      );
-    }),
-  );
-}
-
 const AUDIT_WORDS = {
   dismiss: "Dismissed",
   undo_dismiss: "Brought back",
@@ -805,6 +736,7 @@ const AUDIT_WORDS = {
 /** "dashboard (Chrome)" → "from your browser (Chrome)". */
 function clientWords(c) {
   if (c === "leakky") return "automatically";
+  if (c === "dashboard (Leakky app)") return "in the Leakky app";
   const m = /^dashboard \((.*)\)$/.exec(c || "");
   return m ? `from your browser (${m[1]})` : `by ${c}`;
 }
@@ -841,37 +773,6 @@ function twoStepButton(label, confirmText, run) {
   return box;
 }
 
-function renderAttention(attention, now, startedAt) {
-  renderBulk(attention);
-  const current = startedAt ? attention.filter((a) => a.last_ts >= startedAt) : attention;
-  const older = startedAt ? attention.filter((a) => a.last_ts < startedAt) : [];
-  // Open the most serious new item the first time we show it.
-  if (!state.autoOpened && current.length) {
-    state.expanded.add(current[0].id);
-    state.autoOpened = true;
-  }
-  const parts = [];
-  if (current.length) parts.push(h("div", { className: "alist" }, ...current.map((a) => alertRow(a, now))));
-  else
-    parts.push(h("div", { className: "empty-card", text: startedAt
-      ? `Nothing new since Leakky started (${clock(startedAt)}).`
-      : `All clear for ${rangeWords()}.` }));
-  if (older.length) {
-    const fold = h("details", { className: "older" },
-      h("summary", {},
-        h("strong", { text: `From before Leakky last started (${older.length})` }),
-        h("span", { className: "muted", text: " · recorded by an earlier run, some by rules that have since been fixed" })),
-      h("div", { className: "older-bar" },
-        twoStepButton(`Dismiss these ${older.length}`, `Dismiss all ${older.length} older items?`, () =>
-          setStatus(older.map((a) => a.id), "ack", `Dismissed ${older.length} older items.`, "open"))),
-      h("div", { className: "alist" }, ...older.map((a) => alertRow(a, now))));
-    fold.open = state.olderOpen;
-    fold.addEventListener("toggle", () => (state.olderOpen = fold.open));
-    parts.push(fold);
-  }
-  $("attention").replaceChildren(...parts);
-}
-
 /** New-alert awareness: "New" badges since the last visit, the tab title,
  *  and (opt-in) desktop notifications while the tab is open. */
 function trackNew(attention) {
@@ -892,8 +793,7 @@ function trackNew(attention) {
     });
     n.onclick = () => {
       window.focus();
-      state.expanded.add(a.id);
-      refresh();
+      location.hash = `#/alerts/${a.id}`;
     };
   }
   state.firstLoadDone = true;
@@ -902,14 +802,11 @@ function trackNew(attention) {
 function renderNotifyButton() {
   const b = $("notify-btn");
   if (!("Notification" in window)) {
-    b.hidden = true;
+    $("notify-row").hidden = true;
     return;
   }
   const on = state.notify && Notification.permission === "granted";
-  b.textContent = on ? "Notifications on" : "Notify me";
-  b.title = on
-    ? "You'll get a desktop notification for new Act now / Check soon items while this tab is open. Click to turn off."
-    : "Get a desktop notification for new Act now / Check soon items while this tab is open.";
+  b.textContent = on ? "Turn off" : "Turn on";
   b.setAttribute("aria-pressed", on ? "true" : "false");
 }
 
@@ -959,9 +856,7 @@ function renderStrip(sum) {
         className: `chip s-${s}${sum.findings[s] ? "" : " zero"}`,
         title: `${LEVEL[s].meaning} Click to list them in the activity log.`,
         onclick: () => {
-          $("raw-fold").open = true;
-          setFilter("min_severity", s);
-          $("raw-fold").scrollIntoView({ behavior: "smooth", block: "start" });
+          showDetails("min_severity", s);
         },
       }, h("span", { className: "n", text: fmtN.format(sum.findings[s] || 0) }), h("span", { text: LEVEL[s].word })),
     ),
@@ -979,7 +874,8 @@ function renderLegend() {
 
 function renderChart(buckets) {
   const box = $("chart");
-  const W = box.clientWidth || 800;
+  if (!box.clientWidth) return; // its page isn't showing; drawn when it is
+  const W = box.clientWidth;
   const H = box.clientHeight || 170;
   const pad = { l: 34, r: 8, t: 8, b: 22 };
   const iw = W - pad.l - pad.r;
@@ -1038,35 +934,6 @@ function renderChart(buckets) {
   box.replaceChildren(root);
 }
 
-function renderActors(actors) {
-  const flagged = actors.filter((a) => a.findings > 0);
-  if (!flagged.length) {
-    $("actors").replaceChildren(h("div", { className: "empty", text: "No program did anything flagged in this range." }));
-    return;
-  }
-  const maxRisk = Math.max(1, ...flagged.map((a) => a.risk));
-  $("actors").replaceChildren(
-    ...flagged.map((a) => {
-      const w = who(a.key);
-      return h("button", {
-        type: "button",
-        className: `row actor-row${a.max_severity && a.max_severity !== "info" ? ` s-${a.max_severity}` : ""}`,
-        title: `${a.key}\nClick to see this program's activity`,
-        onclick: () => {
-          $("raw-fold").open = true;
-          setFilter("actor", a.key);
-          $("raw-fold").scrollIntoView({ behavior: "smooth", block: "start" });
-        },
-      },
-        h("span", { className: "k" }, h("strong", { text: w.name }), h("span", { className: "muted", text: w.kind ? ` · ${w.kind}` : "" })),
-        h("span", { className: "riskbar" }, h("i", { style: `width: ${Math.round((a.risk / maxRisk) * 100)}%` })),
-        h("span", { className: "risk", text: "", title: `attention score ${a.risk.toFixed(0)}` }),
-        h("span", { className: "kind", text: `${a.findings} ${a.findings === 1 ? "thing" : "things"} noticed; most important: ${a.max_severity ? LEVEL[a.max_severity].word : "—"}` }),
-      );
-    }),
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Raw log
 // ---------------------------------------------------------------------------
@@ -1105,6 +972,7 @@ function setOptions(sel, items, current, label) {
 // ---------------------------------------------------------------------------
 
 function openDrawer(title, ...content) {
+  $("drawer").removeAttribute("data-plain");
   $("d-title").textContent = title;
   $("d-body").replaceChildren(...content);
   $("drawer").hidden = false;
@@ -1123,9 +991,9 @@ function openHelp() {
     h("div", {}, h("h4", { text: "What the buttons do" }),
       dl(
         ["Yes, I expected it", "Hides the alert. If the same thing happens again, it comes back."],
-        ["It's normal for…", "For things an app always does. Leakky stops showing that kind of alert for that app for as long as you choose (1 day to forever). It still keeps a record, and the list of muted alerts is at the bottom of the page. Muting asks you to sign in again first (`sudo leakky ui`), so another program can't quietly do it for you."],
+        ["It's normal for…", "For things an app always does. Leakky stops showing that kind of alert for that app for as long as you choose (1 day to forever). It still keeps a record, and the list of muted alerts is on the Alerts page. Muting asks you to sign in again first (`sudo leakky ui`), so another program can't quietly do it for you."],
         ["No / not sure", "Shows calm next steps, and a button that copies the details so you can ask someone for help."],
-        ["Notify me", "Shows a Mac notification when something new needs a look, while this page is open."],
+        ["Browser notifications (in Settings)", "Shows a notification when something new needs a look, while this page is open."],
       )),
     h("div", {}, h("h4", { text: "Words you'll see" }),
       dl(
@@ -1138,6 +1006,7 @@ function openHelp() {
     h("div", {}, h("h4", { text: "What it can't see" }),
       h("p", { className: "small", text: "It can't read what's inside the data a program sends, only where it went and how much. Very short internet connections (under 2 seconds) can be missed. A program with administrator rights could switch Leakky off; if that happens, Leakky tells you the next time it starts." })),
   );
+  $("drawer").setAttribute("data-plain", "");
 }
 
 function findingCard(f, linkEvents) {
@@ -1147,7 +1016,7 @@ function findingCard(f, linkEvents) {
     h("div", { className: "muted small", text: `${full(f.ts)} · ${who(f.actor_key).name}${f.confidence !== "high" ? ` · confidence: ${f.confidence}` : ""}` }),
     Array.isArray(f.steps) && f.steps.length > 1
       ? stepsList(f.steps, f.actor_key)
-      : h("div", { className: "detail", text: f.detail, title: "Recorded detail" }),
+      : h("div", { className: "detail", "data-private": true, text: f.detail }),
     linkEvents && f.event_ids.length
       ? h("div", { className: "links" }, ...f.event_ids.map((id) => h("button", { type: "button", className: "link", text: "Open the recorded action", onclick: () => openEvent(id) })))
       : null,
@@ -1173,7 +1042,7 @@ async function openAlert(id) {
         : h("p", { className: "muted small", text: "Dismissed." }),
     h("div", {}, h("h4", { text: `Each time it happened (${d.findings.length})` }), h("div", { className: "stack" }, ...d.findings.map((f) => findingCard(f, true)))),
     h("details", {}, h("summary", { text: "For technical people" }),
-      h("p", { className: "muted small", text: `Rule ${a.rule_id} · program id ${a.actor_key}` }),
+      h("p", { className: "muted small", text: `Alert ${a.id} · rule ${a.rule_id} · program id ${a.actor_key}` }),
       h("button", { type: "button", className: "btn", text: "Copy details", onclick: () => copyText(helpText(a, "")) })),
   );
 }
@@ -1222,6 +1091,8 @@ async function loadEvents(reset) {
   const known = new Set(state.events.map((e) => e.id));
   const fresh = top.filter((e) => !known.has(e.id));
   if (!fresh.length) return;
+  // More arrived than one request returns: start again, or some would be missing.
+  if (fresh.length === top.length && top.length === 100) state.pages = 1;
   state.events = state.pages === 1 ? top : [...fresh, ...state.events];
   renderEvents(new Set(fresh.map((e) => e.id)));
 }
@@ -1230,6 +1101,7 @@ async function loadOlder() {
   const last = state.events[state.events.length - 1];
   if (!last) return;
   const older = await api(`/api/events?${eventsQuery({ before: last.id })}`);
+  if (state.events[state.events.length - 1].id !== last.id) return; // reloaded meanwhile
   state.pages += 1;
   state.events = state.events.concat(older);
   renderEvents();
@@ -1240,7 +1112,16 @@ function setFilter(key, value) {
   const map = { min_severity: "f-sev", kind: "f-kind", actor: "f-actor", q: "f-q" };
   if ($(map[key]).value !== value) $(map[key]).value = value;
   state.rawLoaded = false;
-  refresh(true);
+  return refresh(true);
+}
+
+/** Open Activity → Technical details, showing only what was clicked. */
+function showDetails(key, value) {
+  for (const k of Object.keys(state.filters)) state.filters[k] = "";
+  $("f-sev").value = $("f-kind").value = $("f-actor").value = $("f-q").value = "";
+  location.hash = "#/activity";
+  $("tech-fold").open = $("raw-fold").open = true;
+  setFilter(key, value).then(() => $("raw-fold").scrollIntoView({ block: "start" }));
 }
 
 let inflight = false;
@@ -1248,48 +1129,104 @@ async function refresh(resetEvents) {
   if (inflight && !resetEvents) return;
   inflight = true;
   try {
+    const health = await api("/api/health");
+    if (!Object.keys(state.rules).length) state.rules = await api("/api/rules");
     const r = `range=${state.range}`;
-    const [health, sum, tl, alerts, actors, kinds, notes, history] = await Promise.all([
-      api("/api/health"),
+    const { page, key } = route();
+    const [sum, tl, alerts, actors, kinds, notes, history, week, apps] = await Promise.all([
       api(`/api/summary?${r}`),
       api(`/api/timeline?${r}&buckets=60`),
-      api(`/api/alerts?${r}&limit=300`),
+      api(`/api/alerts?range=${ALERT_RANGE}&limit=500`),
       api(`/api/actors?${r}&limit=60`),
       api(`/api/kinds?${r}`),
       api(`/api/notes?${r}`),
       api("/api/audit?limit=50"),
+      api(`/api/timeline?range=${health.now - weekStart(health.now)}&buckets=500`),
+      page === "apps" ? api(`/api/actors?range=${APP_RANGE}&limit=200`) : state.apps,
+      page === "activity" ? loadTimeline() : null,
+      page === "apps" && state.appEvents.has(key) ? loadApp(key) : null,
     ]);
+    state.apps = apps;
     state.lastOk = Date.now();
     state.mode = health.mode;
-    $("signin").hidden = true;
     const rank = (s) => SEVS.length - SEVS.indexOf(s);
-    const attention = alerts.filter((a) => a.status === "open" && rank(a.severity) >= rank("medium"));
-    const muted = alerts.filter((a) => a.status === "muted");
-    const blind = blindSensors(health);
-    renderLive(health);
-    renderBlind(blind);
-    renderVerdict(sum, attention, health.started_at, blind, muted.length, health.stats && health.stats.events);
-    trackNew(attention);
-    renderAttention(attention, health.now, health.started_at);
-    renderNotes(notes, health.now);
-    renderMuted(muted, health.now);
-    renderHistory(history, health.now);
-    renderStrip(sum);
-    renderChart(tl);
-    renderActors(actors);
-    setOptions($("f-kind"), kinds.map(([k, n]) => [k, `${k.replace(/_/g, " ")} (${fmtN.format(n)})`]), state.filters.kind, "All kinds");
-    setOptions($("f-actor"), actors.map((a) => [a.key, who(a.key).name]), state.filters.actor, "All programs");
+    state.data = {
+      health, sum, tl, alerts, actors, kinds, notes, history, week,
+      attention: alerts.filter((a) => a.status === "open" && rank(a.severity) >= rank("medium")),
+      muted: alerts.filter((a) => a.status === "muted"),
+      done: alerts.filter((a) => a.status === "ack"),
+      blind: blindSensors(health),
+      offline: false,
+    };
+    signedOut(false);
+    trackNew(state.data.attention);
+    paint();
     await loadEvents(resetEvents);
   } catch (e) {
     if (e instanceof SignedOut) {
-      $("signin").hidden = false;
+      signedOut(true);
       $("live").replaceChildren(h("span", { className: "dot" }), h("span", { text: "Signed out" }));
     } else {
-      renderLive({ mode: state.mode, stats: {} });
+      // Old data must not keep saying "All quiet" when nothing is answering.
+      if (state.data && Date.now() - state.lastOk >= REFRESH_MS * 3) state.data.offline = true;
+      if (!state.data) showStartup("Leakky isn't answering", "It may be starting up or stopped. This page keeps trying.");
+      paint();
       console.error(e);
     }
   } finally {
     inflight = false;
+  }
+}
+
+/** Before the first answer there's nothing to draw a page from. */
+function showStartup(title, text) {
+  $("startup").replaceChildren(emptyState("partial", title, text));
+  $("startup").hidden = false;
+  $("pages").hidden = true;
+}
+
+function signedOut(yes) {
+  $("startup").hidden = true;
+  $("signin").hidden = !yes;
+  $("pages").hidden = yes;
+  if (yes) renderNavCount(0);
+}
+
+/** Draw the current page from the last data. Skipped when nothing visible
+ *  changed, so a refresh doesn't take keyboard focus or an open choice away. */
+function paint(force) {
+  const d = state.data;
+  if (!d) return;
+  const { health, blind, attention } = d;
+  const { page, id, key } = route();
+  renderLive(d.offline ? { mode: state.mode, stats: {} } : health);
+  const { now, stats, ...rest } = health;
+  const sig = JSON.stringify([
+    page, id, key, state.alertTab, WIDE.matches, Math.floor(now / 60e3), rest, d.offline, blind, d.sum, d.tl, d.actors, d.notes, d.history, d.week, d.alerts,
+    state.apps, state.tl && [state.tl.length, state.tl[0] && state.tl[0].id], key && (state.appEvents.get(key) || []).length,
+    page === "home" ? stats && stats.events : stats && stats.sensors, stats && [stats.needs_access, stats.access_starting], $("page-activity").clientWidth, [...state.newIds], state.showInfo,
+  ]);
+  if (!force && sig === state.painted) return;
+  state.painted = sig;
+  // On Home, the big answer already says it when nothing else needs a look.
+  // (Except Full Disk Access: that needs the steps, first of all on a new Mac.)
+  const saidByHome = page === "home" && !attention.length && !(health.stats && (health.stats.needs_access || health.stats.access_starting));
+  renderBlind(saidByHome ? [] : blind);
+  renderNavCount(attention.length);
+  if (page === "home") renderHome(d);
+  if (page === "alerts") renderAlerts(d);
+  if (page === "apps") renderApps(d);
+  if (page === "activity") {
+    renderTimeline(now);
+    renderStrip(d.sum);
+    renderChart(d.tl);
+    renderNotes(d.notes, now);
+    setOptions($("f-kind"), d.kinds.map(([k, n]) => [k, `${k.replace(/_/g, " ")} (${fmtN.format(n)})`]), state.filters.kind, "All kinds");
+    setOptions($("f-actor"), d.actors.map((a) => [a.key, who(a.key).name]), state.filters.actor, "All programs");
+  }
+  if (page === "settings") {
+    renderMonitoring(health);
+    renderHistory(d.history, now);
   }
 }
 
@@ -1309,13 +1246,23 @@ async function fitRangeToData() {
 }
 
 function wire() {
-  if (!lsGet("lk.introSeen", false)) $("intro").hidden = false;
+  wireShell();
+  $("intro").hidden = lsGet("lk.introSeen", false);
   $("intro-ok").addEventListener("click", () => {
     lsSet("lk.introSeen", true);
     $("intro").hidden = true;
+    $("page-title").focus();
   });
+  $("intro-again").addEventListener("click", () => {
+    $("intro").hidden = false;
+    location.hash = "#/home";
+  });
+  $("help-again").addEventListener("click", openHelp);
+  $("tl-more").addEventListener("click", loadOlderDays);
+  $("tech-fold").addEventListener("toggle", () => paint(true)); // the chart needs a width
   renderRanges();
   renderLegend();
+  $("week-legend").replaceChildren(...WEEK_LEVELS.map((s) => h("span", {}, h("i", { style: `--c: var(--${s})` }), LEVEL[s].word)));
   $("f-sev").addEventListener("change", (e) => setFilter("min_severity", e.target.value));
   $("f-kind").addEventListener("change", (e) => setFilter("kind", e.target.value));
   $("f-actor").addEventListener("change", (e) => setFilter("actor", e.target.value));
@@ -1327,6 +1274,11 @@ function wire() {
   $("raw-fold").addEventListener("toggle", () => $("raw-fold").open && loadEvents(true));
   $("more").addEventListener("click", loadOlder);
   $("help-btn").addEventListener("click", openHelp);
+  if (APP) {
+    $("signin-how").replaceChildren("Enter your Mac password to see your alerts. You do this again after each restart, and at least every 7 days.");
+    $("signin-why").replaceChildren("The password goes to macOS, not to Leakky. It stops other programs on this Mac from signing in and hiding alerts.");
+    $("signin").append(h("p", {}, appButton("Sign in…", "sign-in", true)));
+  }
   $("notify-btn").addEventListener("click", toggleNotify);
   renderNotifyButton();
   // "New" means new since your last visit: remember what you've seen when you leave.
@@ -1335,24 +1287,28 @@ function wire() {
   window.addEventListener("pagehide", remember);
   $("d-close").addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (e) => e.key === "Escape" && closeDrawer());
-  window.addEventListener("resize", () => refresh());
+  window.addEventListener("resize", () => paint());
   // Every 5 s while visible; every 30 s in a background tab (for notifications).
   let ticks = 0;
   setInterval(() => {
     ticks += 1;
-    if (state.mode !== "live") return;
+    if (APP) return; // appTick, once the app has checked the server
+    if (state.mode !== "live" && state.data) return;
+    if (!state.data && !$("signin").hidden) return;
     if (!document.hidden || ticks % 6 === 0) refresh();
   }, REFRESH_MS);
 }
 
 (async () => {
   wire();
-  await signInFromHash();
+  showStartup("Loading…", "");
+  await signInFromHash().catch(() => {});
   try {
     state.rules = await api("/api/rules");
   } catch (_) {
-    /* signed out: handled by refresh() */
+    /* signed out or not answering: handled by refresh() */
   }
   await fitRangeToData();
   await refresh(true);
+  onRoute();
 })();

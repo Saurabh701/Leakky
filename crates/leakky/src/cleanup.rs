@@ -78,9 +78,69 @@ pub fn db_size(db: &Path) -> u64 {
         .sum()
 }
 
+/// Where launchd sends the background service's output.
+pub const LOG: &str = "/Library/Logs/Leakky/leakky.log";
+const LOG_MAX: u64 = 10 << 20;
+const LOG_KEEP: u64 = 1 << 20;
+
+/// Empty the log once it passes 10 MB, keeping its last 1 MB as `<log>.1`.
+/// `out` is this process's own output: nothing happens unless that is `log`
+/// (a terminal, a pipe or another file is left alone). The file is emptied
+/// in place because launchd and the child processes have it open too.
+pub fn cap_log(out: std::fs::File, log: &Path) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let (m, l) = (out.metadata()?, std::fs::symlink_metadata(log)?);
+    if !l.is_file() || (m.dev(), m.ino()) != (l.dev(), l.ino()) || m.len() <= LOG_MAX {
+        return Ok(false);
+    }
+    let mut f = std::fs::File::open(log)?;
+    f.seek(SeekFrom::Start(m.len() - LOG_KEEP))?;
+    let mut tail = Vec::new();
+    f.take(LOG_KEEP).read_to_end(&mut tail)?;
+    lk_sensors::write_private(&log.with_extension("log.1"), &tail)?;
+    out.set_len(0)?;
+    (&out).seek(SeekFrom::Start(0))?;
+    Ok(true)
+}
+
+/// This process's error output as a file, for [`cap_log`].
+pub fn own_output() -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsFd;
+    Ok(std::io::stderr().as_fd().try_clone_to_owned()?.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_is_capped() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("leakky-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("leakky.log");
+        let open = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log)
+                .unwrap()
+        };
+        let mut f = open();
+        f.write_all(b"short\n").unwrap();
+        assert!(!cap_log(open(), &log).unwrap(), "small logs are kept");
+        f.write_all(&vec![b'x'; LOG_MAX as usize]).unwrap();
+        f.write_all(b"last line\n").unwrap();
+        let other = std::fs::File::create(dir.join("other")).unwrap();
+        assert!(!cap_log(other, &log).unwrap(), "someone else's file");
+        assert!(cap_log(open(), &log).unwrap());
+        let old = std::fs::read(dir.join("leakky.log.1")).unwrap();
+        assert!(old.len() as u64 == LOG_KEEP && old.ends_with(b"last line\n"));
+        f.write_all(b"after\n").unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), b"after\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     const T0: TsMs = 1_000_000_000_000;
 

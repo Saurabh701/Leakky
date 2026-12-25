@@ -18,6 +18,12 @@ const ICONS = {
   sun: ["M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8", "M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M18.7 5.3l-1.4 1.4M6.7 17.3l-1.4 1.4"],
   moon: ["M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10"],
   help: ["M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17", "M9.7 9.5a2.4 2.4 0 1 1 3.5 2.2c-.8.4-1.2.9-1.2 1.8", "M12 16.6v.1"],
+  key: ["M8 9.5a4 4 0 1 0 0 8 4 4 0 0 0 0-8", "M11 10.7 19 4M16 6.5l2.5 3M13.5 8.6l1.8 2.2"],
+  file: ["M6 3.5h8L18.5 8v12.5H6z", "M14 3.5V8h4.5"],
+  globe: ["M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17", "M3.5 12h17", "M12 3.5c4.5 5 4.5 12 0 17c-4.5-5-4.5-12 0-17"],
+  again: ["M19 12a7 7 0 1 1-2.2-5.1", "M19.5 3.5v4h-4"],
+  arrow: ["M4 12h15M14 7l5 5-5 5"],
+  back: ["M19 12H5M10 7l-5 5 5 5"],
   lock: ["M6 11h12v9H6z", "M8.5 11V8a3.5 3.5 0 0 1 7 0v3"],
   // What kind of program did it
   assistant: ["M4 5h16v11H11l-4 4v-4H4z", "M9 10.5v.1M12 10.5v.1M15 10.5v.1"],
@@ -46,7 +52,8 @@ function kindIcon(key) {
 }
 
 // ---------------------------------------------------------------------------
-// Pages: #/home, #/alerts, #/alerts/12, #/apps, #/activity, #/settings
+// Pages: #/home, #/alerts, #/alerts/12, #/apps, #/apps/<program>,
+// #/activity, #/settings
 // ---------------------------------------------------------------------------
 
 const PAGES = [
@@ -56,12 +63,21 @@ const PAGES = [
   ["activity", "Activity"],
   ["settings", "Settings"],
 ];
-const RANGED_PAGES = ["apps", "activity"];
 
+/** { page, id: alert number, key: program } from the address bar. */
 function route() {
-  const m = /^#\/([a-z]+)(?:\/(\d+))?$/.exec(location.hash);
-  const known = m && PAGES.some(([id]) => id === m[1]);
-  return known ? { page: m[1], id: m[2] ? Number(m[2]) : null } : { page: "home", id: null };
+  const m = /^#\/([a-z]+)(?:\/(.+))?$/.exec(location.hash);
+  const page = m && PAGES.some(([id]) => id === m[1]) ? m[1] : "home";
+  const arg = (m && m[2]) || null;
+  let key = null;
+  if (page === "apps" && arg) {
+    try {
+      key = decodeURIComponent(arg);
+    } catch (_) {
+      /* not an address we made */
+    }
+  }
+  return { page, id: page === "alerts" && /^\d+$/.test(arg || "") ? Number(arg) : null, key };
 }
 
 function renderNav() {
@@ -91,24 +107,26 @@ function showPage() {
       $(`nav-${id}`).setAttribute("aria-current", "page");
     } else $(`nav-${id}`).removeAttribute("aria-current");
   }
-  $("range-bar").hidden = !RANGED_PAGES.includes(page);
   document.body.dataset.page = page;
 }
 
+let shownPage = null;
 function onRoute() {
-  const { page, id } = route();
+  const { page, id, key } = route();
+  const samePage = shownPage === page;
+  shownPage = page;
   closeDrawer();
   showPage();
-  window.scrollTo(0, 0);
-  if (page === "alerts" && id != null) state.expanded.add(id);
+  if (page === "alerts" && id != null && state.data) state.alertTab = tabOf(state.data, id) || state.alertTab;
+  if (!state.data) return;
   paint();
-  const target = id != null ? $(`alert-${id}`) : null;
-  if (target) {
-    const older = target.closest("details");
-    if (older) older.open = true;
-    target.scrollIntoView({ block: "center" });
-    target.querySelector("button").focus({ preventScroll: true });
-  } else $("page-title").focus({ preventScroll: true });
+  // Apps and Activity load their lists when they're opened.
+  if (!samePage && (page === "apps" || page === "activity")) refresh();
+  // Choosing from the list beside the story keeps your place in the list.
+  if (samePage && WIDE.matches && (id != null || key != null)) return;
+  window.scrollTo(0, 0);
+  const title = id != null || key != null ? $(`page-${page}`).querySelector(".story-title") : null;
+  (title || $("page-title")).focus({ preventScroll: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -163,7 +181,7 @@ const blurOn = () => document.documentElement.classList.contains("blur");
 function blurText(node) {
   const p = node.parentElement;
   // data-plain marks Leakky's own fixed text, which is never private.
-  if (!p || p.closest(".private, [data-plain], svg, select, textarea, pre")) return;
+  if (!p || p.closest(".private, [data-private], [data-plain], svg, select, textarea, pre")) return;
   const parts = splitPrivate(node.nodeValue);
   if (parts.length === 1) return;
   node.replaceWith(...parts.map((s, i) => (i % 2 ? h("span", { className: "private", text: s }) : document.createTextNode(s))));
@@ -235,9 +253,12 @@ function renderMonitoring(health) {
           h("span", { text: s.covers }),
           h("span", { className: `state ${s.ok ? "good" : "bad"}` }, icon(s.ok ? "ok" : "partial"), s.ok ? "Working" : SENSOR_STATE[s.status] || s.status)));
   $("monitoring").replaceChildren(...rows);
+  $("version").textContent = `Leakky ${health.version}`;
 }
 
 function wireShell() {
+  for (const el of document.querySelectorAll("[data-icon]")) el.prepend(icon(el.dataset.icon));
+  WIDE.addEventListener("change", () => paint());
   renderNav();
   $("help-btn").prepend(icon("help"));
   $("side-note").prepend(icon("lock"));

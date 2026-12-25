@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Leakky</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%233b74f2' d='M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3z'/%3E%3C/svg%3E">
 <script src="/theme.js"></script>
 <link rel="stylesheet" href="/app.css">
 </head>
@@ -35,24 +36,21 @@
     <p class="muted">It asks for your Mac password so that other programs on this Mac can't sign in and hide alerts. If you start Leakky with <code>./start.sh</code>, a signed-in page opens by itself.</p>
   </section>
 
-  <div id="pages">
-  <section id="blind" class="blind" role="alert" hidden></section>
+  <section id="startup" class="card" role="status"></section>
 
-  <div id="range-bar" class="range-bar" hidden>
-    <span class="muted">Show the last</span>
-    <div id="ranges" class="seg" role="group" aria-label="Time range"></div>
-  </div>
+  <div id="pages" hidden>
+  <section id="blind" class="blind" role="alert" hidden></section>
 
   <div id="page-home" class="page">
     <section id="hero" class="hero" aria-live="polite"></section>
 
-    <section id="intro" class="card intro" data-plain hidden>
-      <div>
-        <h2>New here?</h2>
-        <p>Leakky keeps an eye on what the programs on this Mac do, especially <strong>AI assistants</strong>, <strong>code editors and their add-ons</strong>, and <strong>anything you install</strong>. It tells you when one touches your passwords, login keys or private files, sends data somewhere new, or sets itself up to run in the background.</p>
-        <p>It <strong>only watches and reports</strong>. It never blocks or deletes anything.</p>
+    <section id="intro" class="card" data-plain hidden>
+      <div class="card-h"><h2>Welcome to Leakky</h2><button id="intro-ok" class="btn" type="button">Got it</button></div>
+      <div class="intro">
+        <div data-icon="eye"><strong>It watches your programs</strong><p>AI assistants, code editors and their add-ons, and anything you install. It tells you when one touches your passwords, login keys or private files, or sends data somewhere new.</p></div>
+        <div data-icon="alerts"><strong>You say if it's expected</strong><p>Most alerts are things you or your tools did on purpose. Each one explains what happened and what to do. Leakky never blocks or deletes anything.</p></div>
+        <div data-icon="activity"><strong>The first week is for learning</strong><p>For 7 days Leakky learns what each program normally does. After that it also points out new behaviour.</p></div>
       </div>
-      <button id="intro-ok" class="btn" type="button">Got it</button>
     </section>
 
     <div class="cols">
@@ -76,47 +74,50 @@
   </div>
 
   <div id="page-alerts" class="page" hidden>
-    <section class="block">
-      <div class="block-title">
-        <h2>To check</h2>
-        <div id="bulk" class="bulk"></div>
-      </div>
-      <p class="muted">Most important first. Open one to see what happened in plain words. If you expected it, click <strong>Yes, I expected it</strong>. If an app always does it, choose <strong>It's normal for…</strong></p>
-      <div id="attention"></div>
-    </section>
-    <details class="block fold" id="muted-fold">
-      <summary><h2>Muted</h2><span class="muted" id="muted-n"></span></summary>
-      <p class="muted">Still recorded, just not shown above. When a mute ends, the alert comes back if it kept happening while muted.</p>
-      <div id="muted" class="notes"></div>
-    </details>
+    <div class="tab-bar">
+      <div id="alert-tabs" class="seg" role="group" aria-label="Which alerts"></div>
+      <div id="bulk" class="bulk"></div>
+    </div>
+    <div class="split">
+      <div id="alert-list" class="card items pick"></div>
+      <section id="story" class="card story" aria-label="What happened"></section>
+    </div>
   </div>
 
   <div id="page-apps" class="page" hidden>
-    <section class="card">
-      <div class="card-h"><h2>Apps that did something flagged</h2></div>
-      <p class="muted">A longer bar means more, or more serious, things recently. It fades over a day. Click one to see what it did. Apps that did nothing unusual aren't listed.</p>
-      <div id="actors" class="list"></div>
-    </section>
+    <p class="muted lede">Apps, assistants and add-ons that did something worth noting. Apps that did nothing unusual aren't listed.</p>
+    <div class="split">
+      <div id="app-list" class="card items pick"></div>
+      <section id="app" class="card story" aria-label="About this app"></section>
+    </div>
   </div>
 
   <div id="page-activity" class="page" hidden>
-    <div class="strip" id="strip"></div>
-    <section class="card">
-      <div class="card-h">
-        <h2>When flagged things happened</h2>
-        <div class="legend" id="legend"></div>
+    <p class="muted lede">Everything Leakky flagged, newest first. It checks everything but only keeps what stands out.</p>
+    <div id="timeline" class="page"></div>
+    <div class="more-row"><button id="tl-more" class="btn" type="button" hidden>Show older days</button></div>
+    <details class="block fold" id="tech-fold">
+      <summary><h2>Technical details</h2><span class="muted">charts, learning notes and the full log</span></summary>
+      <div id="range-bar" class="range-bar">
+        <span class="muted">Show the last</span>
+        <div id="ranges" class="seg" role="group" aria-label="Time range"></div>
       </div>
-      <p class="muted">Leakky checks everything but only keeps what it flagged, so quiet activity doesn't appear here.</p>
-      <div id="chart" class="chart"></div>
-      <div id="tip" class="tip" hidden></div>
-    </section>
-    <details class="block fold" id="notes-fold">
-      <summary><h2>Small things Leakky noticed</h2><span class="muted" id="notes-n"></span></summary>
-      <p class="muted">Low-importance notes. Most are Leakky learning what's normal for each program during its first 7 days. Nothing to do unless one surprises you.</p>
-      <div id="notes" class="notes"></div>
-    </details>
+      <div class="strip" id="strip"></div>
+      <section class="card">
+        <div class="card-h">
+          <h2>When flagged things happened</h2>
+          <div class="legend" id="legend"></div>
+        </div>
+        <div id="chart" class="chart"></div>
+        <div id="tip" class="tip" hidden></div>
+      </section>
+      <details class="block fold" id="notes-fold">
+        <summary><h2>Learning notes</h2><span class="muted" id="notes-n"></span></summary>
+        <p class="muted">Low-importance notes. Most are Leakky learning what's normal for each program during its first 7 days. Nothing to do unless one surprises you.</p>
+        <div id="notes" class="notes"></div>
+      </details>
     <details class="block fold" id="raw-fold">
-      <summary><h2>Technical details</h2><span class="muted">every flagged action, in full</span></summary>
+      <summary><h2>Full log</h2><span class="muted">every flagged action, in full</span></summary>
       <div class="filters">
         <label><span class="sr">Importance</span>
           <select id="f-sev">
@@ -139,6 +140,7 @@
         </table>
       </div>
       <div class="more-row"><button id="more" class="btn" type="button">Load older</button><span id="events-n" class="muted"></span></div>
+    </details>
     </details>
   </div>
 
@@ -167,6 +169,18 @@
       <p class="muted">Every time an alert was dismissed, muted or unmuted, and every mute that ran out. This list can't be edited here. If you see changes you didn't make, something else on this Mac got into your dashboard: tell someone who handles security.</p>
       <div id="history" class="history"></div>
     </section>
+    <section class="card">
+      <h2>Help</h2>
+      <div class="set-row">
+        <div><strong>What the words and buttons mean</strong></div>
+        <button id="help-again" class="btn" type="button">How to read this</button>
+      </div>
+      <div class="set-row">
+        <div><strong>The welcome message</strong></div>
+        <button id="intro-again" class="btn" type="button">Show it again</button>
+      </div>
+      <p id="version" class="muted"></p>
+    </section>
   </div>
   </div>
 </main>
@@ -184,6 +198,8 @@
 
 <script src="/shell.js"></script>
 <script src="/home.js"></script>
+<script src="/alerts.js"></script>
+<script src="/pages.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

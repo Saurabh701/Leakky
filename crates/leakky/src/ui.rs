@@ -44,6 +44,8 @@ const APP_JS: &str = include_str!("../ui/app.js");
 const THEME_JS: &str = include_str!("../ui/theme.js");
 const SHELL_JS: &str = include_str!("../ui/shell.js");
 const HOME_JS: &str = include_str!("../ui/home.js");
+const ALERTS_JS: &str = include_str!("../ui/alerts.js");
+const PAGES_JS: &str = include_str!("../ui/pages.js");
 const APP_CSS: &str = include_str!("../ui/app.css");
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
@@ -757,6 +759,14 @@ pub fn router(st: Arc<UiState>) -> Router {
             get(|| async { asset("text/javascript; charset=utf-8", HOME_JS) }),
         )
         .route(
+            "/alerts.js",
+            get(|| async { asset("text/javascript; charset=utf-8", ALERTS_JS) }),
+        )
+        .route(
+            "/pages.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PAGES_JS) }),
+        )
+        .route(
             "/app.css",
             get(|| async { asset("text/css; charset=utf-8", APP_CSS) }),
         )
@@ -987,10 +997,19 @@ mod tests {
             .split(['"', '\''])
             .filter(|s| s.starts_with('/') && (s.ends_with(".js") || s.ends_with(".css")))
             .collect();
-        assert_eq!(assets.len(), 5, "{assets:?}");
+        assert_eq!(assets.len(), 7, "{assets:?}");
         for a in assets {
-            let (s, _, _) = status(&r, req("GET", a, h).body(Body::empty()).unwrap()).await;
+            let (s, _, text) = status(&r, req("GET", a, h).body(Body::empty()).unwrap()).await;
             assert_eq!(s, StatusCode::OK, "{a}");
+            // names, paths and commands come from programs we don't trust
+            for unsafe_html in [
+                "innerHTML =",
+                "outerHTML",
+                "insertAdjacentHTML",
+                "document.write",
+            ] {
+                assert!(!text.contains(unsafe_html), "{a} uses {unsafe_html}");
+            }
         }
         assert!(!body.contains("<script>") && !body.contains("style="));
         assert!(hs[header::CONTENT_SECURITY_POLICY]

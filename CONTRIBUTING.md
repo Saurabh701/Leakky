@@ -10,6 +10,8 @@ are all welcome. For security issues, see [SECURITY.md](SECURITY.md) instead.
   what happened, or reduce it to a small example with fake paths (`/Users/dev/…`).
 - Include your macOS version, chip (Apple silicon or Intel) and the Leakky commit.
 - Run `leakky doctor` and include its output (it contains no personal data).
+- To show what happened, attach a scrubbed trace: `sudo leakky export --alert ID > trace.ndjson`
+  (or export a `--sample-raw` recording). Read it before attaching; `leakky replay` runs it.
 
 ## Development
 

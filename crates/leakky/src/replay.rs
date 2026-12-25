@@ -21,13 +21,13 @@ pub struct Options<'a> {
     pub min_severity: Severity,
 }
 
-enum Line {
+pub(crate) enum Line {
     Event(Box<Event>),
     /// An eslogger record of a type the normalizer doesn't map yet.
     Unsupported,
 }
 
-fn parse_line(line: &str) -> Result<Line> {
+pub(crate) fn parse_line(line: &str) -> Result<Line> {
     let v: Value = serde_json::from_str(line).context("not JSON")?;
     if v.get("kind").is_some() {
         Ok(Line::Event(Box::new(

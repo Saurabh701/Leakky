@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        **Don't paste raw logs, the database, `eslogger-sample.ndjson` or `ui.token`.** They contain your file paths and commands. Use fake paths like `/Users/dev/...`.
+        **Don't paste raw logs, the database, `eslogger-sample.ndjson` or `ui.token`.** They contain your file paths and commands. Use fake paths like `/Users/dev/...`, or attach a scrubbed trace from `leakky export` (read it first).
   - type: textarea
     id: what
     attributes:

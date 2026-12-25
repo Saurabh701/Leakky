@@ -185,6 +185,7 @@ what makes `replay` and the tests deterministic. Design details are in
 | `leakky doctor` | Check what this Mac is missing |
 | `leakky replay FILE` | Run the engine over recorded events (`--json`, `--db`, `--min-severity`) |
 | `leakky ui --serve --db FILE` | Browse a database without the daemon |
+| `leakky export FILE` / `--alert ID` | Write a scrubbed trace for a bug report to stdout (`--keep-paths`, `--keep-network`) |
 | `leakky rules check` | Validate rules and run their built-in tests |
 | `leakky run` | The daemon itself (`--notify`, `--all-users`, `--no-ui`, `--ui-port`, `--sample-raw`) |
 
@@ -248,6 +249,25 @@ not of the whole monitor.
 A little. For its first 7 days Leakky learns what each program normally does; those notes are
 kept out of the main alert list. Expect a few real alerts that turn out to be expected
 behaviour: dismiss them, or mark them "normal for this app".
+
+**How do I report a bug without sharing my data?**
+`leakky export` writes a scrubbed trace that `leakky replay` runs, so a maintainer can see the
+same alerts without seeing your Mac:
+
+```sh
+sudo leakky export --alert 12 > trace.ndjson             # the evidence behind dashboard alert 12
+sudo leakky run --sample-raw                              # or record 30 s of activity, then:
+sudo leakky export "/Library/Application Support/Leakky/eslogger-sample.ndjson" > trace.ndjson
+```
+
+It replaces tokens, your user and Mac names, email addresses, website names and IP addresses
+(consistently, so the same server stays the same server), and the names of your own files and
+folders. It keeps what detection needs: dot-folders like `~/.ssh`, `~/Library`, the standard
+folders, extensions and `node_modules` packages. Times are shifted to start at 2025-01-01. It
+runs locally, writes only to stdout, and finally checks that no known user, Mac or website name
+is left. **Read the file before you share it**: it can't know every private word (a project
+name inside a command, for example). An alert's evidence holds only the steps Leakky stored,
+so a multi-step alert may need a recording to reproduce fully.
 
 ## How Leakky protects itself
 
@@ -366,7 +386,7 @@ A rule looks like this:
 ```sh
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked                        # 125 tests (plus 104 rule tests), no root needed
+cargo test --locked                        # 132 tests (plus 104 rule tests), no root needed
 cargo run -p leakky -- rules check         # rules and their inline tests
 ```
 

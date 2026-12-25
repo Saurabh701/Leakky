@@ -432,6 +432,15 @@ Network Extension entitlement, notarization.
   (read a decoy `~/.ssh/id_decoy`, `curl` to `example.com`, drop a LaunchAgent in a temp
   label) — used as an end-to-end smoke test.
 - **Perf**: replay a recorded `xcodebuild` / `npm install` firehose and assert CPU/RSS.
+- **Bug-report traces**: `leakky export` (`crates/leakky/src/export.rs`) turns a recording
+  or an alert's stored evidence into `Event` NDJSON that `replay` runs. It scrubs every
+  string generically (walking the serialized event, so new fields are covered): storage
+  redaction, user/full/Mac names, emails, website names and IPs (consistent mapping;
+  IPv4 keeps its /24 so baselines behave the same), personal path components under
+  `/Users/*` (dot-folders, `Library`, standard folders, `node_modules` contents kept,
+  since rules and attribution depend on them), and timestamps rebased to 2025-01-01.
+  Output is stdout only, so a root run writes no file. A test checks that the exported
+  fixture replays to the same (rule, actor) findings.
 
 ---
 

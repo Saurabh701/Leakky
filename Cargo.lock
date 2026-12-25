@@ -474,6 +474,7 @@ dependencies = [
  "lk-schema",
  "lk-sensors",
  "lk-store",
+ "regex",
  "serde",
  "serde_json",
  "tokio",

@@ -116,7 +116,30 @@ cd Leakky
 sudo leakky ui
 ```
 
-Try it first without installing anything (no root needed):
+### With the Mac app
+
+The same monitor, plus a menu bar icon and a window, so you don't need Terminal afterwards.
+Apple silicon only, and there's no ready-made download yet: you build the installer yourself
+(it also needs Apple's Command Line Tools, `xcode-select --install`).
+
+```sh
+macos/build-pkg.sh      # prints where it put Leakky-<version>.pkg; open that file
+```
+
+1. Go through the installer. It asks for your password and opens Leakky at the end. The package
+   isn't signed, so on any Mac that *downloads* it, macOS blocks it until you allow it in System
+   Settings → Privacy & Security.
+2. Choose **Sign in…** and enter your Mac password. macOS asks for it; Leakky never sees it.
+3. Follow the **Full Disk Access** steps on the page. After every update, switch that access off
+   and on again: macOS ties it to the exact build.
+
+You sign in again after each restart, and at least every 7 days. Until you do, the menu bar says
+"Sign in to see alerts"; the monitoring and the desktop notifications work without it. To remove
+everything, use **Leakky → Uninstall Leakky…**; your alerts are kept unless you tick the box.
+
+### Without installing
+
+Try it without installing anything (no root needed):
 
 ```sh
 cargo run -p leakky -- replay fixtures/sample.ndjson            # every bundled scenario
@@ -197,7 +220,7 @@ root too. There's no supported way to get this activity without root on macOS.
 
 **Why should I trust a root tool to watch my other tools?**
 You shouldn't trust it blindly, and that's a fair concern. Here's what you can check:
-- It's open source and small (about 12k lines of Rust).
+- It's open source and small (about 16k lines of Rust, tests included).
 - You build it yourself, and the build uses the exact dependency versions in `Cargo.lock`.
 - It makes no network connections of its own, and includes no HTTP client. (Building it
   downloads its Rust dependencies, pinned in `Cargo.lock`.)
@@ -225,9 +248,11 @@ everything an arbitrary app might do.
 There is no independent or real-malware evaluation yet.
 
 **What does it cost my Mac?**
-On my 8 GB MacBook (Apple silicon), during a ~6-minute sample of normal use:
-- about 35 MB of memory in total across Leakky, its dashboard and the `eslogger`/`nettop` helpers;
-- about 3% of one CPU core.
+On my 8 GB MacBook (Apple silicon), in two samples of under a minute while the Mac was busy:
+- about 45 MB of memory in total across Leakky, its dashboard, the Mac app and the helpers
+  (`eslogger`, `nettop`, `tcpdump`);
+- about 15% and 26% of one CPU core, most of it Apple's `eslogger`. It follows how much the Mac
+  is doing: an earlier 6-minute sample of light use came to about 3%.
 
 Leakky checks everything but **only stores what it flagged**: activity that raised nothing is
 never written to disk. The more serious a finding, the longer it's kept: learning notes for
@@ -262,7 +287,8 @@ sudo leakky export "/Library/Application Support/Leakky/eslogger-sample.ndjson" 
 It replaces tokens, your user and Mac names, email addresses, website names and IP addresses
 (consistently, so the same server stays the same server), and the names of your own files and
 folders. It keeps what detection needs: dot-folders like `~/.ssh`, `~/Library`, the standard
-folders, extensions and `node_modules` packages. Times are shifted to start at 2025-01-01. It
+folders, extensions and `node_modules` packages. Paths inside commands are treated the same way,
+but web address paths (`https://…/this-part`) are kept. Times are shifted to start at 2025-01-01. It
 runs locally, writes only to stdout, and finally checks that no known user, Mac or website name
 is left. **Read the file before you share it**: it can't know every private word (a project
 name inside a command, for example). An alert's evidence holds only the steps Leakky stored,
@@ -314,7 +340,7 @@ much as what it detects. These are the controls it has (described, not audited):
   (under about 2 seconds) can be missed.
 - **Its view depends on `eslogger`.** A macOS update could change it. Leakky shows a "partly
   blind" warning when it can't read the feed, rather than a false all-clear.
-- **No signed releases yet.** You build from source, and Full Disk Access must be re-granted
+- **No signed releases yet.** You build from source (the Mac app: Apple silicon only), and Full Disk Access must be re-granted
   after each update.
 
 ## Project structure

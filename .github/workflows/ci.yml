@@ -35,6 +35,28 @@ jobs:
       - name: Rules and their tests
         run: cargo run --locked -q -p leakky -- rules check
 
+  app:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build
+        run: cargo build --locked -p leakky
+      - name: Dashboard in Chrome
+        run: node crates/leakky/tests/ui/check.mjs
+      - name: Scripts that run as root
+        run: macos/test-scripts.sh
+      - name: Mac app
+        run: macos/test.sh
+      - name: Installer builds
+        run: macos/build-pkg.sh
+
   audit:
     runs-on: macos-latest
     timeout-minutes: 20

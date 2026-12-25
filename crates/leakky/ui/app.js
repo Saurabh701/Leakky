@@ -614,6 +614,15 @@ function renderBlind(blind) {
     );
     return;
   }
+  if (state.data.health.stats.access_starting && blind.every((s) => s.name === "es")) {
+    el.replaceChildren(
+      h("div", { className: "v-icon", "aria-hidden": "true", text: "…" }),
+      h("div", {},
+        h("h2", { text: "File monitoring is starting" }),
+        h("p", { text: "Full Disk Access is on. Until file monitoring has started, usually within a minute, Leakky can't notice programs reading your files. You don't need to do anything." })),
+    );
+    return;
+  }
   el.replaceChildren(
     h("div", { className: "v-icon", "aria-hidden": "true", text: "!" }),
     h("div", {},
@@ -1195,13 +1204,13 @@ function paint(force) {
   const sig = JSON.stringify([
     page, id, key, state.alertTab, WIDE.matches, Math.floor(now / 60e3), rest, d.offline, blind, d.sum, d.tl, d.actors, d.notes, d.history, d.week, d.alerts,
     state.apps, state.tl && [state.tl.length, state.tl[0] && state.tl[0].id], key && (state.appEvents.get(key) || []).length,
-    page === "home" ? stats && stats.events : stats && stats.sensors, $("page-activity").clientWidth, [...state.newIds], state.showInfo,
+    page === "home" ? stats && stats.events : stats && stats.sensors, stats && [stats.needs_access, stats.access_starting], $("page-activity").clientWidth, [...state.newIds], state.showInfo,
   ]);
   if (!force && sig === state.painted) return;
   state.painted = sig;
   // On Home, the big answer already says it when nothing else needs a look.
   // (Except Full Disk Access: that needs the steps, first of all on a new Mac.)
-  const saidByHome = page === "home" && !attention.length && !(health.stats && health.stats.needs_access);
+  const saidByHome = page === "home" && !attention.length && !(health.stats && (health.stats.needs_access || health.stats.access_starting));
   renderBlind(saidByHome ? [] : blind);
   renderNavCount(attention.length);
   if (page === "home") renderHome(d);

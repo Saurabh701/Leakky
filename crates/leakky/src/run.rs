@@ -452,6 +452,7 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
     drop(tx);
     let mut health_tick = tokio::time::interval(std::time::Duration::from_secs(10));
     let mut reported: Vec<(&'static str, String)> = vec![];
+    let mut access_missing_at: Option<lk_schema::TsMs> = None;
 
     let mut stops = StopSignals::new()?;
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
@@ -588,6 +589,7 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                 let mut l = live.lock().unwrap();
                 let sensors = l.get("sensors").cloned();
                 let needs_access = l.get("needs_access").cloned();
+                let access_starting = l.get("access_starting").cloned();
                 *l = serde_json::json!({
                     "events_per_s": (st.events - last_events) / 60,
                     "events": st.events,
@@ -605,6 +607,9 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                 }
                 if let Some(n) = needs_access {
                     l["needs_access"] = n;
+                }
+                if let Some(n) = access_starting {
+                    l["access_starting"] = n;
                 }
                 drop(l);
                 last_events = st.events;
@@ -662,9 +667,14 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                 // switch on, so it can show how instead of a sensor error.
                 let es_down = problems.iter().any(|(n, ..)| *n == "es");
                 let needs_access = es_down && !lk_sensors::has_full_disk_access();
+                if needs_access {
+                    access_missing_at = Some(now);
+                }
                 let mut l = live.lock().unwrap();
                 l["sensors"] = health.to_json(now);
                 l["needs_access"] = needs_access.into();
+                l["access_starting"] =
+                    (es_down && !needs_access && just_granted(access_missing_at, now)).into();
                 drop(l);
             }
             _ = tick.tick() => {
@@ -736,9 +746,22 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Full Disk Access was missing until moments ago, so file monitoring is
+/// still starting. After two minutes it's a fault like any other.
+fn just_granted(missing_at: Option<lk_schema::TsMs>, now: lk_schema::TsMs) -> bool {
+    missing_at.is_some_and(|t| now - t < 120_000)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::split_fields;
+    use super::{just_granted, split_fields};
+
+    #[test]
+    fn a_fault_is_not_called_starting_for_long() {
+        assert!(!just_granted(None, 1_000_000), "access was never missing");
+        assert!(just_granted(Some(1_000_000), 1_010_000));
+        assert!(!just_granted(Some(1_000_000), 1_120_000));
+    }
 
     #[test]
     fn second_instance_is_refused() {

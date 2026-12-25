@@ -128,6 +128,9 @@
     const access = [{ ...blind[0], name: "es" }];
     shown({ attention: [], blind: access, health: { ...real.health, stats: { ...real.health.stats, sensors: access, needs_access: true } } });
     check("missing Full Disk Access shows how to fix it", !$("blind").hidden && text("#blind h2").startsWith("One step left") && $$("#blind li").length === 3, text("#blind"));
+    state.data = { ...state.data, health: { ...real.health, stats: { ...real.health.stats, sensors: access, needs_access: false, access_starting: true } } };
+    paint(); // not forced: the change itself must redraw the page
+    check("just after access is switched on, it says starting, not broken", !$("blind").hidden && text("#blind h2") === "File monitoring is starting" && text("#hero h2") !== "All quiet", text("#blind"));
     check("the menu bar status isn't “ok” when partly blind", appStatus().state === "partial", appStatus().state);
     state.data = real;
     paint(true);

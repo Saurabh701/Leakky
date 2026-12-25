@@ -560,6 +560,12 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                 }
             }
             _ = stats_tick.tick() => {
+                // No log file (running in a terminal) is the usual error here.
+                if let Ok(true) = crate::cleanup::own_output()
+                    .and_then(|f| crate::cleanup::cap_log(f, Path::new(crate::cleanup::LOG)))
+                {
+                    tracing::info!("log passed 10 MB: emptied, last part kept in leakky.log.1");
+                }
                 let st = &pl.stats;
                 let findings: u64 = st.findings.values().sum();
                 let mut kinds: Vec<_> = st.by_kind.iter().collect();

@@ -276,7 +276,8 @@ impl UiState {
 /// Root-only on purpose: whoever holds it can dismiss and mute alerts, and
 /// anything running as the desktop user (the code we watch) could read a
 /// user-owned copy. So opening a new dashboard session takes an admin
-/// password (`sudo leakky ui`); the browser cookie then lasts 30 days.
+/// password (`sudo leakky ui`); the session then lasts 7 days, or until the
+/// dashboard restarts.
 pub fn ensure_token(path: &Path) -> Result<String> {
     if let Ok(t) = std::fs::read_to_string(path) {
         let t = t.trim().to_owned();
@@ -539,6 +540,9 @@ fn client_label(headers: &HeaderMap) -> String {
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    if ua.contains("LeakkyApp/") {
+        return "dashboard (Leakky app)".into();
+    }
     let browser = ["Edg/", "Firefox/", "Chrome/", "Safari/", "curl/"]
         .iter()
         .find(|b| ua.contains(**b))
@@ -1295,5 +1299,12 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(client_label(&h), "dashboard (Chrome)");
+        h.insert(
+            header::USER_AGENT,
+            "Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 (KHTML, like Gecko) LeakkyApp/0.1.0"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(client_label(&h), "dashboard (Leakky app)");
     }
 }

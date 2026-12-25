@@ -9,7 +9,8 @@
 //! - user names (`/Users/<name>` and the bare name), the account's full name
 //!   and this Mac's names;
 //! - email addresses;
-//! - file and folder names in home folders, except dot-folders, `Library`,
+//! - file and folder names in home folders and on other volumes, and relative
+//!   paths in commands, except dot-folders, `Library`,
 //!   the standard folders (Desktop, Downloads…) and what sits inside
 //!   `node_modules` or a dot-folder (rules and attribution need those);
 //! - website names and IP addresses, mapped consistently so "the same server
@@ -111,14 +112,44 @@ pub struct Stats {
 
 static USERS_PATH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"/Users/([^/\s"':;,=]+)"#).unwrap());
-/// A home path inside a longer string (stops at whitespace and quotes).
-static HOME_IN_TEXT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"/Users/[^/\s"':;,=]+(?:/[^/\s"':;,=]*)*"#).unwrap());
+/// A home or volume path inside a longer string: quoted (names can have
+/// spaces), or up to the next space that isn't escaped with a backslash.
+static PATH_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?x)
+        (?:') (?P<p1>(?:/Users/|/Volumes/|~/)[^']*) '
+      | (?:") (?P<p2>(?:/Users/|/Volumes/|~/)[^"]*) "
+      | (?:^|[^\w./~-]) (?P<p3>(?:/Users/|/Volumes/|~/)(?:\\.|[^\s"':;,=|&<>()\\])*)"#,
+    )
+    .unwrap()
+});
+/// `--file=/Users/me/My Work/x` as one argument: the path runs to the end.
+static OPTION_PATH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(-[\w-]+=)((?:/Users/|/Volumes/|~/).*)$").unwrap());
+/// `clients/acme/plan.txt` in a command. Not `@scope/package` (which AI tool
+/// plug-in ran matters) and not `https://…`.
+static RELATIVE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(^|[\s"'=:;,(|&<>])((?:[\w.]|\\.)(?:[\w.@%+-]|\\.)*(?:/(?:[\w.@%+-]|\\.)+)+/?)"#)
+        .unwrap()
+});
+static MIME_TYPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:application|audio|font|image|multipart|text|video)/[\w.+-]+$").unwrap()
+});
+static IPV6_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(^|[^\w:.])([0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7})($|[^\w:.])").unwrap()
+});
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}").unwrap()
 });
 static URL_HOST: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"://(?:[^/@\s]*@)?([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})").unwrap()
+});
+/// A one-word server name (`http://intranet/…`), only after network schemes.
+static URL_SHORT_HOST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:https?|wss?|ssh|s?ftps?|git|smb|afp|postgres(?:ql)?|mysql|redis|mongodb)://(?:[^/@\s]*@)?([a-z][a-z0-9-]+)(?:[:/?\s]|$)",
+    )
+    .unwrap()
 });
 static IPV4: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|[^0-9.])((\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}))(?:$|[^0-9.])").unwrap()
@@ -156,6 +187,12 @@ const STANDARD_NAMES: &[&str] = &[
     "Gemfile",
     "go.mod",
     "node_modules",
+    // Inside an app: which program it is depends on these.
+    "Contents",
+    "MacOS",
+    "Frameworks",
+    "Helpers",
+    "Resources",
 ];
 /// Under `Library`, folders holding the user's own files: names below them
 /// are scrubbed again.
@@ -270,7 +307,10 @@ impl Scrubber {
                     self.add_user(&u);
                 }
             }
-            for c in URL_HOST.captures_iter(s) {
+            for c in URL_HOST
+                .captures_iter(s)
+                .chain(URL_SHORT_HOST.captures_iter(s))
+            {
                 self.add_host(&c[1]);
             }
         }
@@ -289,7 +329,7 @@ impl Scrubber {
         let mut ev = ev.clone();
         ev.ts = EPOCH_MS + (ev.ts - self.t0.unwrap_or(ev.ts)).max(0);
         lk_store::redact::redact_event(&mut ev);
-        // Addresses whose format is known (IPv6 isn't found in free text).
+        // Addresses whose format is known (with a port, IPv6 has brackets).
         match &mut ev.kind {
             EventKind::NetConnection { remote, local, .. } => {
                 *remote = self.address(remote);
@@ -301,24 +341,30 @@ impl Scrubber {
             _ => {}
         }
         let mut v = serde_json::to_value(&ev)?;
-        self.walk(&mut v);
+        self.walk(&mut v, false);
         let ev: Event =
             serde_json::from_value(v).context("scrubbed event no longer fits the schema")?;
         self.stats.tokens += masks(&ev).saturating_sub(before);
         Ok(ev)
     }
 
-    fn walk(&mut self, v: &mut Value) {
+    fn walk(&mut self, v: &mut Value, command: bool) {
         match v {
-            Value::String(s) => *s = self.text(s),
-            Value::Array(a) => a.iter_mut().for_each(|x| self.walk(x)),
-            Value::Object(o) => o.values_mut().for_each(|x| self.walk(x)),
+            Value::String(s) => *s = self.scrub_text(s, command),
+            Value::Array(a) => a.iter_mut().for_each(|x| self.walk(x, command)),
+            Value::Object(o) => o.iter_mut().for_each(|(k, x)| self.walk(x, k == "args")),
             _ => {}
         }
     }
 
     /// Scrub one string.
     pub fn text(&mut self, s: &str) -> String {
+        self.scrub_text(s, false)
+    }
+
+    /// `command`: the string is (part of) a command line, so relative paths
+    /// in it are the user's file names too.
+    fn scrub_text(&mut self, s: &str, command: bool) -> String {
         let mut out = redact_str(s).into_owned();
         out = EMAIL
             .replace_all(&out, |c: &regex::Captures| {
@@ -338,14 +384,7 @@ impl Scrubber {
                     .clone()
             })
             .into_owned();
-        // A string that is itself a home path may contain spaces.
-        out = if out.starts_with("/Users/") {
-            self.home_path(&out)
-        } else {
-            HOME_IN_TEXT
-                .replace_all(&out, |c: &regex::Captures| self.home_path(&c[0]))
-                .into_owned()
-        };
+        out = self.paths_in_text(&out, command);
         // Full and machine names first: they can contain the user name.
         for (orig, fake) in self.names.clone() {
             out = replace_word(&out, &orig, &fake, |n| self.stats.names += n);
@@ -362,8 +401,75 @@ impl Scrubber {
                 out = replace_host(&out, &orig, &fake, |n| self.stats.hosts += n);
             }
             out = self.ipv4_in_text(&out);
+            out = IPV6_IN_TEXT
+                .replace_all(&out, |c: &regex::Captures| match c[2].parse() {
+                    Ok(a) => format!("{}{}{}", &c[1], self.ipv6(a), &c[3]),
+                    Err(_) => c[0].to_owned(),
+                })
+                .into_owned();
         }
         out
+    }
+
+    fn paths_in_text(&mut self, s: &str, command: bool) -> String {
+        // A string that is itself a path may contain spaces.
+        if s.starts_with("/Users/") || s.starts_with("/Volumes/") {
+            return self.any_path(s);
+        }
+        if let Some(c) = OPTION_PATH.captures(s) {
+            return format!("{}{}", &c[1], self.any_path(&c[2]));
+        }
+        // "/Applications/Google Chrome.app/…" has no relative path in it.
+        let command = command
+            && !["/Applications/", "/Library/", "/System/"]
+                .iter()
+                .any(|d| s.starts_with(d));
+        let mut out = String::with_capacity(s.len());
+        let mut last = 0;
+        for c in PATH_IN_TEXT.captures_iter(s) {
+            let path = c.name("p1").or(c.name("p2")).or(c.name("p3")).unwrap();
+            out.push_str(&self.between_paths(&s[last..path.start()], command));
+            out.push_str(&self.any_path(path.as_str()));
+            last = path.end();
+        }
+        out.push_str(&self.between_paths(&s[last..], command));
+        out
+    }
+
+    fn between_paths(&mut self, s: &str, command: bool) -> String {
+        if command {
+            self.relative_paths(s)
+        } else {
+            s.to_owned()
+        }
+    }
+
+    /// A path in a home folder (`/Users/x/…`, `~/…`) or on another volume.
+    fn any_path(&mut self, p: &str) -> String {
+        for root in ["~/", "/Volumes/"] {
+            if let Some(tail) = p.strip_prefix(root) {
+                return if self.keep_paths {
+                    p.to_owned()
+                } else {
+                    format!("{root}{}", self.home_tail(tail))
+                };
+            }
+        }
+        self.home_path(p)
+    }
+
+    fn relative_paths(&mut self, s: &str) -> String {
+        if self.keep_paths {
+            return s.to_owned();
+        }
+        RELATIVE_PATH
+            .replace_all(s, |c: &regex::Captures| {
+                if MIME_TYPE.is_match(&c[2]) {
+                    return c[0].to_owned();
+                }
+                format!("{}{}", &c[1], self.home_tail(&c[2]))
+            })
+            .into_owned()
     }
 
     /// `/Users/<name>/rest…` with the user and personal names replaced.
@@ -521,13 +627,22 @@ impl Scrubber {
         if a.is_loopback() || a.is_unspecified() || (a.segments()[0] & 0xffc0) == 0xfe80 {
             return a;
         }
+        // The documentation range: never a real server, and what we map to,
+        // so an address that was already replaced stays as it is.
+        if a.segments()[..2] == [0x2001, 0xdb8] {
+            return a;
+        }
         if let Some(m) = self.v6.get(&a) {
             return *m;
         }
         let s = a.segments();
+        // Past 65,535 addresses numbers repeat; never a reason to stop.
         let nets = self.v6_nets.len() as u16;
-        let net = *self.v6_nets.entry([s[0], s[1], s[2]]).or_insert(nets + 1);
-        let host = self.v6.len() as u16 + 1;
+        let net = *self
+            .v6_nets
+            .entry([s[0], s[1], s[2]])
+            .or_insert(nets.wrapping_add(1));
+        let host = (self.v6.len() as u16).wrapping_add(1);
         let m = Ipv6Addr::new(0x2001, 0xdb8, net, 0, 0, 0, 0, host);
         self.stats.addresses += 1;
         self.v6.insert(a, m);
@@ -781,7 +896,8 @@ pub fn run(o: Options) -> Result<bool> {
         .collect();
     if leaks.is_empty() {
         eprintln!(
-            "check: no known user, Mac or website names left. Read it through before sharing."
+            "check: no known user, Mac or website names left. This can't catch everything: commands are \
+             exported as typed apart from what was recognised, and web address paths are kept. Read those before sharing."
         );
         Ok(true)
     } else {
@@ -842,6 +958,44 @@ mod tests {
         match &e.kind {
             EventKind::FileOpen { path, .. } => path,
             _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn names_inside_commands_are_hidden() {
+        let run = |cmd: &str| {
+            let mut e = ev(1, "/bin/sh", &["sh", "-c", cmd], open("/tmp/x"));
+            e.process.cwd = None;
+            let (out, _) = scrub_all(&[e], false, false);
+            out[0].process.args[2].clone()
+        };
+        for cmd in [
+            "cat '/Users/alice/clients/Acme Corp/Merger Plan.docx'",
+            "cat \"/Users/alice/clients/Acme Corp/Merger Plan.docx\"",
+            "cat /Users/alice/clients/Acme\\ Corp/Merger\\ Plan.docx",
+            "cat ~/clients/Acme/Merger.docx",
+            "cd clients/Acme && ls",
+            "--file=/Users/alice/Acme Corp/Merger Plan.docx",
+            "cat '/Volumes/Acme Corp/Merger Plan.docx'",
+            "/bin/cat clients/Acme/Merger.docx",
+            "git clone git@github.com:Acme/Merger.git",
+            "curl http://acme/x",
+            "ping 2606:4700::6810:84e5",
+        ] {
+            let got = run(cmd).to_lowercase();
+            for bad in ["acme", "corp", "merger", "plan", "clients", "alice", "2606"] {
+                assert!(!got.contains(bad), "{bad} in {got}");
+            }
+        }
+        // What detection needs is unchanged.
+        for cmd in [
+            "npx -y @acme/mcp-server",
+            "curl -H 'Content-Type: application/json' -d @~/.aws/credentials",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "cat ~/Library/Keychains/login.keychain-db",
+            "date 10:20:30",
+        ] {
+            assert_eq!(run(cmd), cmd);
         }
     }
 

@@ -1,4 +1,6 @@
-#!/bin/bash
+#!/bin/bash -p
+# -p: ignore BASH_ENV and functions from the environment, so another program
+# can't slip its own code in to run as root.
 # Start Leakky's background monitor, now and at every boot. Needs root.
 # Used by the installer and by the app's "Start Leakky" button.
 set -euo pipefail

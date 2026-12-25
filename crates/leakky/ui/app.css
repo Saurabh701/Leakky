@@ -429,7 +429,7 @@ ol.steps .step-what { font-family: var(--mono); font-size: 12px; overflow-wrap: 
 .flow.tall .flow-n strong { margin-top: 2px; }
 .flow.tall .flow-a { flex: none; flex-direction: row; gap: 8px; padding-left: 13px; }
 .flow.tall .flow-a .ico { width: 22px; height: 22px; transform: rotate(90deg); order: -1; margin-right: 18px; }
-@container (max-width: 560px) {
+@container (max-width: 660px) {
   .flow { flex-direction: column; align-items: stretch; }
   .flow .flow-n { max-width: none; display: grid; grid-template-columns: 48px minmax(0, 1fr); column-gap: 14px; justify-items: start; text-align: left; }
   .flow .flow-n .kind-ico { grid-row: 1 / 3; }

@@ -20,6 +20,7 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 cargo run -p leakky -- rules check
+node crates/leakky/tests/ui/check.mjs   # after changing crates/leakky/ui (needs Chrome and Node 22+)
 ```
 
 Everything except the live daemon runs without root. `replay` runs the full

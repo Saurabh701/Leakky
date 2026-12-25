@@ -1,0 +1,142 @@
+// Dashboard checks that run inside the page, so any browser engine can run
+// them. Evaluates to a promise of [{ name, ok, got }]. Expects a freshly
+// loaded, signed-in page showing fixtures/sample.ndjson; it dismisses and
+// mutes alerts, so use a throwaway database.
+(async () => {
+  const results = [];
+  const check = (name, ok, got) => results.push({ name, ok: !!ok, got: ok ? "" : String(got) });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const $$ = (sel) => [...document.querySelectorAll(sel)];
+  const text = (sel) => (document.querySelector(sel) || {}).textContent || "";
+  /** Wait until `f` is true (up to 3 s), so slow machines don't fail. */
+  const until = async (f) => {
+    for (let i = 0; i < 60; i++) {
+      try {
+        if (f()) return true;
+      } catch (_) {
+        /* not drawn yet */
+      }
+      await sleep(50);
+    }
+    return false;
+  };
+  const go = async (hash) => {
+    location.hash = hash;
+    await until(() => location.hash === hash && !document.getElementById(`page-${route().page}`).hidden);
+    await sleep(50);
+  };
+  const press = (sel, label) => {
+    const b = $$(sel).find((x) => x.textContent.includes(label));
+    if (!b) throw new Error(`no “${label}” button in ${sel}`);
+    b.click();
+  };
+  const count = () => state.data.attention.length;
+
+  try {
+    // Home
+    check("page loads", await until(() => state.data && !$("pages").hidden), text("#startup"));
+    const total = count();
+    check("Home says Act now for urgent alerts", text("#hero h2") === "Act now", text("#hero h2"));
+    check("Home lists the top three", $$("#home-alerts a").length === 3, $$("#home-alerts a").length);
+    check("the week chart has seven days", $$("#week li").length === 7, $$("#week li").length);
+    check("welcome shows the first time", !$("intro").hidden, "hidden");
+    $("intro-ok").click();
+    check("welcome closes", $("intro").hidden, "still open");
+
+    // Every page, and the address bar
+    for (const [id, label] of PAGES) {
+      await go(`#/${id}`);
+      check(`${label} opens from its address`, text("#page-title") === label && $$('[aria-current="page"]').length === 1, text("#page-title"));
+    }
+    history.back();
+    check("Back returns to the page before", await until(() => route().page === "activity"), location.hash);
+
+    // Alerts: each one draws, and the picture never contradicts the title
+    for (const a of state.data.attention) {
+      await go(`#/alerts/${a.id}`);
+      await until(() => text("#story .what") || $$("#story .flow, #story .more").length);
+      check(`alert ${a.rule_id} is explained`, text("#story .story-title") === alertTitle(a) && $$("#story .decide").length === 1, text("#story"));
+    }
+    const leak = state.data.attention.find((a) => a.rule_id === "LK-SEQ-001" && a.actor_key.startsWith("ext:"));
+    await go(`#/alerts/${leak.id}`);
+    const flow = $$("#story .flow-n strong").map((x) => x.textContent).join(" → ");
+    check("the leak is drawn as steps", flow === "evil-pub.helpful-theme → Your SSH key → A website", flow);
+
+    // Answering an alert
+    press("#story .decide button", "Yes, I expected it");
+    check("dismiss moves it to Done", await until(() => count() === total - 1 && state.data.done.length === 1), count());
+    press("#toast button", "Undo");
+    check("undo brings it back", await until(() => count() === total), count());
+    await go(`#/alerts/${leak.id}`);
+    press("#story .decide button", "It's normal for");
+    await refresh(true);
+    paint(true);
+    check("a refresh keeps the mute choices open", $$("#story .decide button").some((b) => b.textContent === "7 days"), text("#story .decide"));
+    press("#story .decide button", "7 days");
+    check("mute moves it to Muted", await until(() => state.data.muted.length === 1), state.data.muted.length);
+    press("#alert-tabs button", "Muted");
+    await go(`#/alerts/${leak.id}`);
+    press("#story .decide button", "Unmute");
+    check("unmute brings it back", await until(() => count() === total), count());
+
+    // Apps and Activity
+    await go("#/apps");
+    check("Apps lists programs", await until(() => $$("#app-list a").length > 3), $$("#app-list a").length);
+    await go(`#/apps/${encodeURIComponent(leak.actor_key)}`);
+    check("an app shows its alerts and activity", await until(() => $$("#app .tl button").length && $$("#app .items a").length), text("#app"));
+    press("#app button", "See every detail");
+    check("the full log opens filtered to it", await until(() => route().page === "activity" && $("raw-fold").open && $("f-actor").value === leak.actor_key && $$("#events tr").length), location.hash);
+    check("Activity groups by day", await until(() => $$("#timeline section h2").length), text("#timeline"));
+
+    // Privacy blur: nothing private readable, in text or tooltips
+    setBlur(true);
+    const readable = () => {
+      const out = $$("[title]").map((e) => e.title);
+      const w = document.createTreeWalker($("pages"), NodeFilter.SHOW_TEXT);
+      while (w.nextNode()) {
+        const p = w.currentNode.parentElement;
+        if (!p.closest(".private, [data-private], [data-plain], pre, select")) out.push(w.currentNode.nodeValue);
+      }
+      return out.filter((t) => /~\/|\/Users\/|\d+\.\d+\.\d+\.\d+|collector\.|paste\.|curl -/.test(t));
+    };
+    for (const p of ["#/activity", `#/alerts/${leak.id}`, `#/apps/${encodeURIComponent(leak.actor_key)}`]) {
+      await go(p);
+      await sleep(150);
+      check(`blur hides private details on ${route().page}`, !readable().length && $$(".private, [data-private]").length, readable().slice(0, 3).join(" | ") || "nothing was blurred");
+    }
+    setBlur(false);
+
+    // Theme
+    setTheme("dark");
+    const dark = getComputedStyle(document.body).backgroundColor;
+    setTheme("light");
+    check("themes differ", dark !== getComputedStyle(document.body).backgroundColor, dark);
+    setTheme("system");
+
+    // Honest states
+    await go("#/home");
+    const real = state.data;
+    const shown = (patch) => {
+      state.data = { ...real, ...patch };
+      paint(true);
+      return text("#hero h2");
+    };
+    const blind = [{ name: "files", covers: "file activity", status: "silent", ok: false, since: Date.now() }];
+    check("quiet when nothing is open", shown({ attention: [] }) === "All quiet", text("#hero h2"));
+    check("never “All quiet” when partly blind", shown({ attention: [], blind }) === "Leakky can't see everything", text("#hero h2"));
+    check("never “All quiet” when not answering", shown({ attention: [], offline: true }) === "Leakky isn't answering", text("#hero h2"));
+    state.data = real;
+    paint(true);
+
+    // Names come from programs we don't trust
+    const evil = "<img src=x onerror=window.pwned=1>";
+    state.data = { ...real, attention: [{ ...leak, actor_key: `app:${evil}`, title: evil, rule_id: "none" }] };
+    paint(true);
+    check("a hostile name stays text", !window.pwned && !$$("#pages img").length && text("#home-alerts").includes("<img"), text("#home-alerts"));
+    state.data = real;
+    paint(true);
+  } catch (e) {
+    check("checks ran to the end", false, `${e} ${e.stack || ""}`);
+  }
+  return results;
+})()

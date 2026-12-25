@@ -19,7 +19,7 @@ catch everything. See [what it can't do](#what-it-cant-do).
 
 [Quick start](#quick-start) · [How it works](#how-it-works) · [FAQ](#faq) · [Self-protection](#how-leakky-protects-itself) · [Limits](#what-it-cant-do) · [Roadmap](#roadmap)
 
-![Leakky dashboard showing an alert: a fictional editor extension read an SSH key and uploaded it](docs/images/dashboard.png)
+![Leakky dashboard: a list of alerts, and one drawn as steps: a fictional editor extension read an SSH key, then sent 3.3 KB to a website](docs/images/dashboard.png)
 
 *The dashboard replaying a bundled test scenario. `evil-pub.helpful-theme` is a fictional extension.*
 
@@ -63,14 +63,13 @@ key and uploads it. Leakky credits it to that specific extension, not just "VS C
 
 In the dashboard the same alert reads:
 
-> **ACT NOW** · **A secret was read, then sent somewhere new on the internet** · evil-pub.helpful-theme · add-on for VS Code
+> **Act now** · **A secret was read, then sent somewhere new on the internet** · evil-pub.helpful-theme · add-on for VS Code
 >
-> **What happened**
-> `helper` read your SSH key, which logs you in to servers and GitHub (`~/.ssh/id_ed25519`) → *+1 s* connected to `collector.helpful-theme.dev` → *+3 s* sent 3.3 KB
+> **evil-pub.helpful-theme** → read → **Your SSH key** (`~/.ssh/id_ed25519`) → sent 3.3 KB to, 1 s later → **A website** (`collector.helpful-theme.dev`)
 >
 > **Why this could matter:** A sensitive file was read and, seconds later, the same program sent data to a server it had never contacted before. This is the classic pattern of data theft.
 >
-> **It's usually fine if:** you asked a tool or AI assistant to upload something (for example publishing your project).
+> **It's usually fine if:** You asked a tool or AI assistant to upload something (for example publishing your project).
 >
 > **Did you expect this?** `Yes, I expected it` · `It's normal for evil-pub.helpful-theme…` · `No / not sure`
 
@@ -91,7 +90,7 @@ Secrets that appear in command lines are replaced with `[REDACTED]` before anyth
 | 🧭 **Attribution** | Process tree plus the "responsible" process, extension and MCP-server pinning, with confidence levels. Each step names the **app** you'd recognise ("Google Chrome", not its helper process) |
 | 🌐 **Website names** | Destinations are shown as names like `github.com`, learned locally from the Mac's own DNS answers and from the name an app sends when opening a secure connection. Leakky never sends a lookup of its own |
 | 📈 **Learning** | Per-program baselines over the first 7 days; new behaviour after that is pointed out |
-| 🖥️ **Dashboard** | Local web page with plain-language alerts, dismiss/mute with expiry, and an append-only change history |
+| 🖥️ **Dashboard** | Local web page that says first whether anything needs you, then draws each alert as steps (app → SSH key → website). See what each app did and a day-by-day timeline, dismiss or mute with expiry, and check an append-only change history. Light and dark, with a button that blurs private details for screenshots |
 | 🔔 **Notifications** | A desktop notification for each new **Act now** alert, even with the dashboard closed (`--notify high` adds Check soon, `--notify off` turns them off). Never for repeats or muted alerts, at most 3 per 10 minutes, and no file paths, since notifications can show on the lock screen |
 
 That's 40 YAML rules (with 104 built-in tests), 5 multi-step sequence detections, and
@@ -388,11 +387,17 @@ cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked                        # 132 tests (plus 104 rule tests), no root needed
 cargo run -p leakky -- rules check         # rules and their inline tests
+node crates/leakky/tests/ui/check.mjs      # dashboard, in headless Chrome (Node 22+; build first)
 ```
 
 The tests include fuzz-style tests for the eslogger, `lsof` and `nettop` parsers, a property
 test that token-shaped secrets don't survive redaction, an end-to-end test of the unprivileged
 dashboard, and a check that no real machine data is in the repo. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## Credits
+
+The dashboard's design was inspired by [lookout](https://github.com/TheRohit/lookout), a network
+dashboard for OpenWrt routers by Rohit Meshram. No code was copied from it.
 
 ## License
 

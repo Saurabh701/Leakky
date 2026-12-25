@@ -314,11 +314,23 @@ args redaction (regex for common token shapes: `ghp_`, `sk-`, `AKIA`, JWTs,
   5 min) with `ok` / `degraded` and a reason (e.g. >5 % of eslogger records unreadable).
   Silence for 3× the interval, or a dead sensor task, also counts. Any of these shows
   "Leakky is partly blind" instead of an all-clear.
-- Read-only API (v1): `/api/alerts`, `/api/actors`, `/api/actors/:id/timeline`,
-  `/api/events?filter=`, `/api/health`, `/api/stream` (SSE).
-- Views: **Alerts** · **Actors** (apps / extensions / agents / MCP servers, sorted by
-  risk) · **Actor profile** (timeline, endpoints, files, children, permissions) ·
-  **Permissions** (TCC matrix) · **Persistence** · **Sensor health**.
+- Read-only API: `/api/health`, `/api/rules`, `/api/summary`, `/api/timeline`, `/api/alerts`,
+  `/api/alerts/{id}`, `/api/actors`, `/api/kinds`, `/api/notes`, `/api/events`,
+  `/api/events/{id}`, `/api/audit`. The only writes are alert status changes.
+- Pages (each has its own `#/…` address): **Home** (one answer: does anything need you?) ·
+  **Alerts** (list beside the chosen alert's story and step picture; To check, Muted, Done) ·
+  **Apps** (what each program did) · **Activity** (day by day; charts and the full log under
+  Technical details) · **Settings** (theme, privacy blur, sensor health, change history).
+- The UI is plain HTML, CSS and scripts embedded in the binary (`crates/leakky/ui/`), with no
+  build step. Names, paths and commands come from programs we don't trust, so the scripts only
+  ever set text, never HTML; a test enforces it.
+- Home never says "All quiet" while a sensor is failing or the daemon isn't answering, and open
+  alerts stay listed however old they are.
+- Step pictures are drawn only when the program shown is the one that acted. Changes noticed by
+  comparing settings (add-ons, permissions, some startup items) are credited to whoever reported
+  them, so they stay sentences.
+- "Hide private details" blurs text on the page for screenshots. It isn't a security control.
+- `crates/leakky/tests/ui/` checks every page in a real browser against the bundled scenarios.
 
 Notifications (`notify.rs`): `osascript` run as the console user (`launchctl asuser` +
 `sudo -u`), since a root process can't post to the user's Notification Centre;

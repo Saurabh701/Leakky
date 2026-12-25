@@ -969,7 +969,7 @@ async function openAlert(id) {
         : h("p", { className: "muted small", text: "Dismissed." }),
     h("div", {}, h("h4", { text: `Each time it happened (${d.findings.length})` }), h("div", { className: "stack" }, ...d.findings.map((f) => findingCard(f, true)))),
     h("details", {}, h("summary", { text: "For technical people" }),
-      h("p", { className: "muted small", text: `Rule ${a.rule_id} · program id ${a.actor_key}` }),
+      h("p", { className: "muted small", text: `Alert ${a.id} · rule ${a.rule_id} · program id ${a.actor_key}` }),
       h("button", { type: "button", className: "btn", text: "Copy details", onclick: () => copyText(helpText(a, "")) })),
   );
 }

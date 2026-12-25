@@ -385,7 +385,7 @@ A rule looks like this:
 ```sh
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked                        # 132 tests (plus 104 rule tests), no root needed
+cargo test --locked                        # 133 tests (plus 104 rule tests), no root needed
 cargo run -p leakky -- rules check         # rules and their inline tests
 node crates/leakky/tests/ui/check.mjs      # dashboard, in headless Chrome (Node 22+; build first)
 ```

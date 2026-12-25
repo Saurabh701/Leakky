@@ -92,6 +92,10 @@ fn steps(parts: Vec<Option<Event>>) -> Vec<Event> {
 struct Window {
     sensitive: Option<Trigger>,
     keychain: Option<Trigger>,
+    /// The read before the latest one: a connection or its size can be
+    /// reported after a later read, and still belongs to this one.
+    sensitive_before: Option<Trigger>,
+    keychain_before: Option<Trigger>,
     /// Last new endpoint contacted (for SEQ-003), with its event.
     new_endpoint: Option<(TsMs, String, Event)>,
 }
@@ -111,6 +115,31 @@ pub struct Correlator {
     since_prune: u32,
     /// program path → (registered at, description, event) for SEQ-004.
     payloads: HashMap<String, (TsMs, String, Event)>,
+}
+
+/// Start watching after a new read. The one it replaces is kept if an upload
+/// may still be reported for it.
+fn arm(latest: &mut Option<Trigger>, before: &mut Option<Trigger>, t: Trigger) {
+    if let Some(old) = latest.replace(t) {
+        let reported = old.fired.iter().any(|f| *f != "LK-SEQ-002");
+        if !reported && (before.is_none() || old.new_endpoint.is_some()) {
+            *before = Some(old);
+        }
+    }
+}
+
+impl Trigger {
+    fn connected(&mut self, ev: &Event, dest: &str, new: bool, snap: &dyn Fn() -> Event) {
+        self.any_connection.get_or_insert(dest.to_owned());
+        if new && self.new_endpoint.is_none() {
+            self.new_endpoint = Some(dest.to_owned());
+            self.endpoint_pid = Some(ev.process.pid);
+            self.conn = Some(snap()); // the new endpoint is the interesting one
+        }
+        if self.conn.is_none() {
+            self.conn = Some(snap());
+        }
+    }
 }
 
 impl Correlator {
@@ -282,7 +311,12 @@ impl Correlator {
             self.prune(ev.ts);
         }
         let w = self.state.entry(scope.to_owned()).or_default();
-        for t in [&mut w.sensitive, &mut w.keychain] {
+        for t in [
+            &mut w.sensitive,
+            &mut w.keychain,
+            &mut w.sensitive_before,
+            &mut w.keychain_before,
+        ] {
             if t.as_ref().is_some_and(|x| ev.ts - x.ts > window) {
                 *t = None;
             }
@@ -299,12 +333,20 @@ impl Correlator {
             .iter()
             .any(|f| f.tags.iter().any(|t| t == "keychain"))
         {
-            w.keychain = Some(Trigger::new(ev.ts, what(), snap()));
+            arm(
+                &mut w.keychain,
+                &mut w.keychain_before,
+                Trigger::new(ev.ts, what(), snap()),
+            );
         } else if rule_findings
             .iter()
             .any(|f| f.tags.iter().any(|t| t == "credential-access"))
         {
-            w.sensitive = Some(Trigger::new(ev.ts, what(), snap()));
+            arm(
+                &mut w.sensitive,
+                &mut w.sensitive_before,
+                Trigger::new(ev.ts, what(), snap()),
+            );
         }
 
         let mut out = vec![];
@@ -382,29 +424,43 @@ impl Correlator {
                 if remote_is_new == Some(true) {
                     w.new_endpoint = Some((ev.ts, dest.clone(), snap()));
                 }
-                for t in [w.sensitive.as_mut(), w.keychain.as_mut()]
-                    .into_iter()
-                    .flatten()
-                {
-                    t.any_connection.get_or_insert(dest.clone());
-                    if remote_is_new == Some(true) && t.new_endpoint.is_none() {
-                        t.new_endpoint = Some(dest.clone());
-                        t.endpoint_pid = Some(ev.process.pid);
-                        t.conn = Some(snap()); // the new endpoint is the interesting one
-                    }
-                    if t.conn.is_none() {
-                        t.conn = Some(snap());
+                // Short connections are reported a little late, with their real
+                // time: one from before the latest read belongs to the read
+                // before it, if there was one.
+                for (latest, before) in [
+                    (&mut w.sensitive, &mut w.sensitive_before),
+                    (&mut w.keychain, &mut w.keychain_before),
+                ] {
+                    let t = match latest {
+                        Some(t) if ev.ts >= t.ts => Some(t),
+                        _ => before.as_mut().filter(|t| ev.ts >= t.ts),
+                    };
+                    if let Some(t) = t {
+                        t.connected(ev, &dest, remote_is_new == Some(true), &snap);
                     }
                 }
             }
             EventKind::NetBytes { bytes_out, .. } => {
-                for t in [w.sensitive.as_mut(), w.keychain.as_mut()]
-                    .into_iter()
-                    .flatten()
-                {
-                    t.bytes_out += bytes_out;
-                    if t.endpoint_pid == Some(ev.process.pid) {
-                        t.endpoint_bytes += bytes_out;
+                let pid = Some(ev.process.pid);
+                for (latest, before) in [
+                    (&mut w.sensitive, &mut w.sensitive_before),
+                    (&mut w.keychain, &mut w.keychain_before),
+                ] {
+                    let since = latest.as_ref().map_or(TsMs::MAX, |t| t.ts);
+                    let theirs = latest.as_ref().is_some_and(|t| t.endpoint_pid == pid);
+                    if let Some(t) = latest.as_mut().filter(|t| ev.ts >= t.ts) {
+                        t.bytes_out += bytes_out;
+                        if theirs {
+                            t.endpoint_bytes += bytes_out;
+                        }
+                    }
+                    if let Some(t) = before.as_mut().filter(|t| ev.ts >= t.ts) {
+                        if ev.ts < since {
+                            t.bytes_out += bytes_out;
+                        }
+                        if t.endpoint_pid == pid && !theirs {
+                            t.endpoint_bytes += bytes_out;
+                        }
                     }
                 }
             }
@@ -412,7 +468,10 @@ impl Correlator {
         }
 
         let thr = self.cfg.exfil_bytes;
-        if let Some(t) = w.sensitive.as_mut() {
+        for t in [w.sensitive_before.as_mut(), w.sensitive.as_mut()]
+            .into_iter()
+            .flatten()
+        {
             if let (false, Some(dest), true) = (
                 t.fired.contains(&"LK-SEQ-001"),
                 &t.new_endpoint,
@@ -436,7 +495,10 @@ impl Correlator {
                 ));
             }
         }
-        if let Some(t) = w.keychain.as_mut() {
+        for t in [w.keychain_before.as_mut(), w.keychain.as_mut()]
+            .into_iter()
+            .flatten()
+        {
             let egress = t.bytes_out >= thr || t.any_connection.is_some();
             if !t.fired.contains(&"LK-SEQ-005") && egress {
                 t.fired.push("LK-SEQ-005");
@@ -634,6 +696,79 @@ mod tests {
             "{}",
             f.detail
         );
+    }
+
+    /// Short connections arrive about 1 s late and their size about 3 s late,
+    /// both with the time they really happened.
+    #[test]
+    fn late_reports_belong_to_the_read_before_them() {
+        let a = Actor::AiAgent { name: "a".into() };
+        let read = |ts, name: &str| {
+            ev(
+                ts,
+                EventKind::FileOpen {
+                    path: format!("/Users/x/.ssh/{name}"),
+                    access: FileAccess::Read,
+                },
+            )
+        };
+        let conn = |ts| {
+            ev(
+                ts,
+                EventKind::NetConnection {
+                    proto: NetProto::Tcp,
+                    local: None,
+                    remote: "203.0.113.5:443".into(),
+                    remote_host: None,
+                    state: None,
+                },
+            )
+        };
+        let sent = |ts| {
+            ev(
+                ts,
+                EventKind::NetBytes {
+                    bytes_in: 0,
+                    bytes_out: 3400,
+                    interval_ms: 0,
+                },
+            )
+        };
+        // (events in the order they arrive) → SEQ-001 findings
+        let run = |events: Vec<Event>, tag: &str| {
+            let mut c = Correlator::default();
+            let mut out = vec![];
+            for e in events {
+                let mut f = cred(e.ts);
+                f.tags = vec![tag.into()];
+                let is_read = matches!(e.kind, EventKind::FileOpen { .. });
+                let new = matches!(e.kind, EventKind::NetConnection { .. }).then_some(true);
+                let rules = if is_read { vec![f] } else { vec![] };
+                out.extend(c.observe(&e, &a, Confidence::High, &rules, None, &[], new));
+            }
+            out
+        };
+        let one = |events, what: &str| {
+            let out = run(events, "credential-access");
+            assert_eq!(out.len(), 1, "{what}: {out:?}");
+            assert!(out[0].detail.contains("id_a") && out[0].detail.contains("3400 bytes"));
+        };
+        // read a, upload it at 100 ms, read b at 200 ms
+        one(
+            vec![read(0, "id_a"), read(200, "id_b"), conn(100), sent(120)],
+            "b before the connection was reported",
+        );
+        one(
+            vec![read(0, "id_a"), conn(100), read(1200, "id_b"), sent(120)],
+            "b before the size was reported",
+        );
+        let kc = run(vec![read(0, "a"), read(200, "b"), conn(100)], "keychain");
+        assert_eq!(kc.len(), 1, "{kc:?}");
+        // The connection was over before anything was read
+        for tag in ["credential-access", "keychain"] {
+            let out = run(vec![read(200, "id_a"), conn(100), sent(120)], tag);
+            assert!(out.is_empty(), "{tag}: {out:?}");
+        }
     }
 
     #[test]

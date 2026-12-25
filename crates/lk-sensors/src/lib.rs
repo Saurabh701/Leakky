@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 pub mod eslogger;
+mod flows;
 pub mod inventory;
 pub mod names;
 pub mod netpoll;

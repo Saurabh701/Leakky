@@ -142,8 +142,18 @@ ES has no network events. v1 approximates:
 - Reverse DNS + a small local DNS cache built from `mDNSResponder` unified-log entries
   where available → best-effort hostname.
 
-**Known gaps (documented, surfaced in UI):** connections shorter than the poll interval
-are missed; hostnames may be unknown (CDN IPs); no SNI. v2 `NEFilterDataProvider` closes
+- `nettop` runs through `script(1)`, which gives it a terminal: into a pipe it saves up 16 KB, so
+  sizes arrived up to half a minute late. They're held 1.7 s so the connection is reported first.
+  nettop's sizes appear to include packets sent again, so they can be a little high.
+- `tcpdump --immediate-mode -k` on SYN/FIN/RST packets (`flows.rs`) → TCP connections too short
+  for the polls, with the process macOS names and the bytes sent (from the sequence numbers).
+  Immediate mode matters: the process is looked up when the packet is read, so batched packets of
+  a program that has already exited have no name. A connection counts once answered. It's reported
+  about 1 s late, with its real time, so the reads that led to it come first; its size about 2.5 s
+  after it closes, and only if nettop didn't report it. No name means no event, never a guess.
+
+**Known gaps:** short QUIC and other UDP exchanges are missed; hostnames come from `names` (4.3b)
+and may be unknown. v2 `NEFilterDataProvider` closes
 all three (gets `remoteHostname`, exact audit token, every flow).
 
 ### 4.3 `persist` — persistence & permissions state

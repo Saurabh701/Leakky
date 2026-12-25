@@ -403,11 +403,12 @@ async function send(path, body) {
 }
 
 let toastTimer;
-function toast(message, undo) {
+function toast(message, undo, button) {
   const t = $("toast");
   t.replaceChildren(
     h("span", { text: message }),
     ...(undo ? [h("button", { type: "button", className: "link", text: "Undo", onclick: async () => { t.hidden = true; await undo(); } })] : []),
+    ...(button ? [button] : []),
   );
   t.hidden = false;
   clearTimeout(toastTimer);
@@ -423,7 +424,10 @@ async function setStatus(ids, status, message, prev, days) {
     if (route().page === "alerts" && ids.includes(route().id)) history.replaceState(null, "", "#/alerts");
     toast(message, prev ? () => setStatus(res.changed, prev, "Restored.", null) : null);
   } catch (e) {
-    toast(
+    if (APP && (e instanceof SignedOut || e instanceof NeedsFreshSignin))
+      toast(e instanceof SignedOut ? "You're signed out." : "Muting needs your password, so other programs can't silence alerts. Then choose mute again.",
+        null, appButton("Enter password…", "sign-in"));
+    else toast(
       e instanceof SignedOut ? "Signed out: run `sudo leakky ui` again."
         : e instanceof NeedsFreshSignin ? "To mute, sign in again first: run `sudo leakky ui` and mute from the tab it opens. This stops a program that copied your browser's saved sign-in from silencing alerts."
         : "Couldn't save that change.",
@@ -469,16 +473,51 @@ function actionButtons(a) {
   ];
 }
 
+async function signInWith(nonce) {
+  const r = await fetch("/api/session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ nonce }),
+  });
+  if (r.ok) setSession((await r.json()).session);
+  return r.ok;
+}
+
 async function signInFromHash() {
   const m = location.hash.match(/nonce=([0-9a-f]+)/);
   if (!m) return;
   history.replaceState(null, "", location.pathname);
-  const r = await fetch("/api/session", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ nonce: m[1] }),
-  });
-  if (r.ok) setSession((await r.json()).session);
+  await signInWith(m[1]);
+}
+
+// ---------------------------------------------------------------------------
+// The Mac app (macos/): the same page in its own window. The page can only
+// ask it for the actions named here; the app decides whether to do them.
+// ---------------------------------------------------------------------------
+
+const APP = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.leakky;
+const appButton = (text, action, primary) =>
+  h("button", { type: "button", className: primary ? "btn primary" : "btn", text, onclick: () => APP.postMessage(action) });
+
+/** Called by the app after the password prompt. */
+async function appSignIn(nonce) {
+  const ok = await signInWith(nonce);
+  if (ok) $("toast").hidden = true;
+  await refresh(true);
+  return ok;
+}
+
+/** What the menu bar shows. Never claims more than Home does. */
+function appStatus() {
+  if (!$("signin").hidden) return { state: "signed-out", title: "Signed out", urgent: false };
+  if (!state.data) return { state: "offline", title: "Leakky isn't answering", urgent: false };
+  const d = state.data;
+  const s = homeStatus(d);
+  return {
+    state: d.offline ? "offline" : d.blind.length ? "partial" : "ok",
+    title: s.title,
+    urgent: d.attention.some((a) => a.severity === "critical"),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -551,6 +590,21 @@ function renderBlind(blind) {
   const el = $("blind");
   el.hidden = !blind.length;
   if (!blind.length) return;
+  if (state.data.health.stats.needs_access) {
+    el.replaceChildren(
+      h("div", { className: "v-icon", "aria-hidden": "true", text: "!" }),
+      h("div", {},
+        h("h2", { text: "One step left: let Leakky see file activity" }),
+        h("p", { text: "macOS only allows this if you switch on Full Disk Access for leakky. Until then Leakky can't notice programs reading your files." }),
+        h("ol", {},
+          h("li", { text: "Open System Settings → Privacy & Security → Full Disk Access." }),
+          h("li", {}, APP ? "If leakky isn't in the list, show it in Finder and drag it in. " : "If leakky isn't in the list, click +, press ⌘⇧G and paste ", APP ? null : h("code", { text: "/usr/local/libexec/leakky/leakky" })),
+          h("li", { text: "Switch leakky on. If it already is, switch it off and on again: an update needs that." })),
+        APP ? h("div", { className: "bulk" }, appButton("Open System Settings", "open-access", true), appButton("Show leakky in Finder", "reveal")) : null,
+        h("p", { className: "muted small", text: "This message goes away by itself within a minute." })),
+    );
+    return;
+  }
   el.replaceChildren(
     h("div", { className: "v-icon", "aria-hidden": "true", text: "!" }),
     h("div", {},
@@ -1133,7 +1187,9 @@ function paint(force) {
   if (!force && sig === state.painted) return;
   state.painted = sig;
   // On Home, the big answer already says it when nothing else needs a look.
-  renderBlind(page === "home" && !attention.length ? [] : blind);
+  // (Except Full Disk Access: that needs the steps, first of all on a new Mac.)
+  const saidByHome = page === "home" && !attention.length && !(health.stats && health.stats.needs_access);
+  renderBlind(saidByHome ? [] : blind);
   renderNavCount(attention.length);
   if (page === "home") renderHome(d);
   if (page === "alerts") renderAlerts(d);
@@ -1196,6 +1252,11 @@ function wire() {
   $("raw-fold").addEventListener("toggle", () => $("raw-fold").open && loadEvents(true));
   $("more").addEventListener("click", loadOlder);
   $("help-btn").addEventListener("click", openHelp);
+  if (APP) {
+    $("signin-how").replaceChildren("Enter your Mac password to see your alerts.");
+    $("signin-why").replaceChildren("The password goes to macOS, not to Leakky. It stops other programs on this Mac from signing in and hiding alerts.");
+    $("signin").append(h("p", {}, appButton("Sign in…", "sign-in", true)));
+  }
   $("notify-btn").addEventListener("click", toggleNotify);
   renderNotifyButton();
   // "New" means new since your last visit: remember what you've seen when you leave.

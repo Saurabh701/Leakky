@@ -581,6 +581,7 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                 );
                 let mut l = live.lock().unwrap();
                 let sensors = l.get("sensors").cloned();
+                let needs_access = l.get("needs_access").cloned();
                 *l = serde_json::json!({
                     "events_per_s": (st.events - last_events) / 60,
                     "events": st.events,
@@ -595,6 +596,9 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                 });
                 if let Some(s) = sensors {
                     l["sensors"] = s;
+                }
+                if let Some(n) = needs_access {
+                    l["needs_access"] = n;
                 }
                 drop(l);
                 last_events = st.events;
@@ -648,7 +652,14 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                     }
                 }
                 reported = problems.iter().map(|(n, s, _)| (*n, s.clone())).collect();
-                live.lock().unwrap()["sensors"] = health.to_json(now);
+                // Tell the page when the cause is the one thing the user must
+                // switch on, so it can show how instead of a sensor error.
+                let es_down = problems.iter().any(|(n, ..)| *n == "es");
+                let needs_access = es_down && !lk_sensors::has_full_disk_access();
+                let mut l = live.lock().unwrap();
+                l["sensors"] = health.to_json(now);
+                l["needs_access"] = needs_access.into();
+                drop(l);
             }
             _ = tick.tick() => {
                 let now = now_ms();

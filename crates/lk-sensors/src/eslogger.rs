@@ -145,7 +145,13 @@ impl Sensor for EsloggerSensor {
                 {
                     return Ok(());
                 }
-                tokio::time::sleep(backoff).await;
+                // Waiting for the user to switch on Full Disk Access: notice soon.
+                let wait = if has_full_disk_access() {
+                    backoff
+                } else {
+                    backoff.min(Duration::from_secs(5))
+                };
+                tokio::time::sleep(wait).await;
                 // A run that lasted a while resets the backoff.
                 backoff = if started.elapsed() > Duration::from_secs(300) {
                     Duration::from_secs(1)

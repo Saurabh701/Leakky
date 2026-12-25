@@ -308,7 +308,8 @@ pre.raw {
   background: var(--high-bg); border: 1px solid var(--high); border-radius: 12px; padding: 14px 18px; margin-bottom: 16px;
 }
 .blind h2 { font-size: 15px; margin-bottom: 4px; }
-.blind ul { margin: 6px 0 4px; padding-left: 18px; }
+.blind ul, .blind ol { margin: 6px 0 4px; padding-left: 18px; }
+.blind .bulk { margin: 10px 0 8px; }
 .blind li { margin: 2px 0; }
 .blind p { margin: 0; max-width: 80ch; }
 .blind .v-icon { --sev-t: var(--high-t); --sev-bg: var(--surface); }

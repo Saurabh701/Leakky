@@ -125,6 +125,10 @@
     check("quiet when nothing is open", shown({ attention: [] }) === "All quiet", text("#hero h2"));
     check("never “All quiet” when partly blind", shown({ attention: [], blind }) === "Leakky can't see everything", text("#hero h2"));
     check("never “All quiet” when not answering", shown({ attention: [], offline: true }) === "Leakky isn't answering", text("#hero h2"));
+    const access = [{ ...blind[0], name: "es" }];
+    shown({ attention: [], blind: access, health: { ...real.health, stats: { ...real.health.stats, sensors: access, needs_access: true } } });
+    check("missing Full Disk Access shows how to fix it", !$("blind").hidden && text("#blind h2").startsWith("One step left") && $$("#blind li").length === 3, text("#blind"));
+    check("the menu bar status isn't “ok” when partly blind", appStatus().state === "partial", appStatus().state);
     state.data = real;
     paint(true);
 

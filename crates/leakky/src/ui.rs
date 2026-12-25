@@ -41,6 +41,9 @@ pub const DEFAULT_PORT: u16 = 7878;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
+const THEME_JS: &str = include_str!("../ui/theme.js");
+const SHELL_JS: &str = include_str!("../ui/shell.js");
+const HOME_JS: &str = include_str!("../ui/home.js");
 const APP_CSS: &str = include_str!("../ui/app.css");
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
@@ -742,6 +745,18 @@ pub fn router(st: Arc<UiState>) -> Router {
             get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }),
         )
         .route(
+            "/theme.js",
+            get(|| async { asset("text/javascript; charset=utf-8", THEME_JS) }),
+        )
+        .route(
+            "/shell.js",
+            get(|| async { asset("text/javascript; charset=utf-8", SHELL_JS) }),
+        )
+        .route(
+            "/home.js",
+            get(|| async { asset("text/javascript; charset=utf-8", HOME_JS) }),
+        )
+        .route(
             "/app.css",
             get(|| async { asset("text/css; charset=utf-8", APP_CSS) }),
         )
@@ -966,7 +981,18 @@ mod tests {
         // static page is public, with CSP
         let (s, hs, body) = status(&r, req("GET", "/", h).body(Body::empty()).unwrap()).await;
         assert_eq!(s, StatusCode::OK);
-        assert!(body.contains("app.js"));
+        // every script and stylesheet the page asks for is served, and nothing
+        // is inline (the CSP would block it)
+        let assets: Vec<&str> = body
+            .split(['"', '\''])
+            .filter(|s| s.starts_with('/') && (s.ends_with(".js") || s.ends_with(".css")))
+            .collect();
+        assert_eq!(assets.len(), 5, "{assets:?}");
+        for a in assets {
+            let (s, _, _) = status(&r, req("GET", a, h).body(Body::empty()).unwrap()).await;
+            assert_eq!(s, StatusCode::OK, "{a}");
+        }
+        assert!(!body.contains("<script>") && !body.contains("style="));
         assert!(hs[header::CONTENT_SECURITY_POLICY]
             .to_str()
             .unwrap()

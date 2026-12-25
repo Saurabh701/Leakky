@@ -5,13 +5,18 @@
 //! - one long-running `nettop -P -d -L 0 -s 2` (delta mode) → a `net_bytes`
 //!   event per process that sent or received data in the interval.
 //!
-//! Known gaps (v2's NEFilterDataProvider closes them): connections shorter
-//! than the poll interval are missed, and there is no hostname/SNI, so
-//! `remote_host` is empty and baselines key endpoints by /24.
+//! - `tcpdump` on connections' opening and closing packets → the same two
+//!   events for TCP connections too short for the polls (see `flows.rs`).
+//!
+//! Known gaps (v2's NEFilterDataProvider closes them): short QUIC and other
+//! UDP exchanges are missed, and there is no hostname here, so `remote_host`
+//! is empty and baselines key endpoints by /24.
 
+use crate::flows::{Flows, Seen, Shared};
 use crate::{is_root, now_ms, Check, CheckStatus, EventTx, Sensor};
 use lk_schema::{Event, EventKind, NetProto, ProcessRef, Source};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -39,7 +44,7 @@ pub struct Conn {
 }
 
 /// Loopback and link-local traffic is local IPC, not egress.
-fn is_local(remote: &str) -> bool {
+pub(crate) fn is_local(remote: &str) -> bool {
     let host = remote.rsplit_once(':').map_or(remote, |(h, _)| h);
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host.starts_with("127.")
@@ -107,9 +112,13 @@ pub fn parse_nettop_line(line: &str) -> Option<(i32, u64, u64)> {
 }
 
 fn event(pid: i32, kind: EventKind) -> Event {
+    event_at(now_ms(), pid, kind)
+}
+
+fn event_at(ts: i64, pid: i32, kind: EventKind) -> Event {
     Event {
         v: lk_schema::SCHEMA_VERSION,
-        ts: now_ms(),
+        ts,
         source: Source::NetPoll,
         process: ProcessRef {
             pid,
@@ -120,10 +129,76 @@ fn event(pid: i32, kind: EventKind) -> Event {
     }
 }
 
-/// Why nettop isn't delivering byte counts right now (None = it is).
-type NettopProblem = Arc<Mutex<Option<String>>>;
+fn connection(c: &Conn) -> EventKind {
+    let udp = c.proto == "udp";
+    EventKind::NetConnection {
+        proto: if udp { NetProto::Udp } else { NetProto::Tcp },
+        local: Some(c.local.clone()),
+        remote: c.remote.clone(),
+        remote_host: None,
+        state: Some(if udp { "connected" } else { "established" }.into()),
+    }
+}
 
-async fn lsof_loop(tx: EventTx, interval: Duration, nettop: NettopProblem) -> anyhow::Result<()> {
+/// Why a helper isn't delivering right now (None = it is).
+type Problem = Arc<Mutex<Option<String>>>;
+
+/// Run tcpdump until it exits, reporting short connections.
+async fn flows_loop(
+    tx: &EventTx,
+    shared: &Mutex<Shared>,
+    problem: &Problem,
+    unnamed: &AtomicU64,
+) -> anyhow::Result<()> {
+    let own = std::process::id() as i32;
+    let mut child = crate::flows::command().spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
+    let mut lines = BufReader::new(stdout).lines();
+    let mut flows = Flows::default();
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tokio::select! {
+            line = lines.next_line() => match line? {
+                Some(l) => {
+                    *problem.lock().unwrap() = None;
+                    flows.packet(&l, now_ms());
+                }
+                None => break,
+            },
+            _ = tick.tick() => {
+                let ready = flows.due(now_ms(), &mut shared.lock().unwrap());
+                unnamed.fetch_add(std::mem::take(&mut flows.unnamed), Ordering::Relaxed);
+                for s in ready {
+                    let ev = match s {
+                        Seen::Connection { conn, ts } => event_at(ts, conn.pid, connection(&conn)),
+                        Seen::Sent { pid, bytes, ts } => event_at(ts, pid, EventKind::NetBytes {
+                            bytes_in: 0,
+                            bytes_out: bytes,
+                            interval_ms: 0,
+                        }),
+                    };
+                    if ev.process.pid != own && tx.send(ev).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    child.wait().await?;
+    anyhow::bail!("tcpdump exited")
+}
+
+async fn lsof_loop(
+    tx: EventTx,
+    interval: Duration,
+    nettop: Problem,
+    short: Problem,
+    unnamed: Arc<AtomicU64>,
+    shared: Arc<Mutex<Shared>>,
+) -> anyhow::Result<()> {
     let own = std::process::id() as i32;
     let mut prev: HashSet<Conn> = HashSet::new();
     let mut tick = tokio::time::interval(interval);
@@ -134,6 +209,8 @@ async fn lsof_loop(tx: EventTx, interval: Duration, nettop: NettopProblem) -> an
         if last_beat.elapsed() >= crate::HEARTBEAT {
             last_beat = std::time::Instant::now();
             let problem = nettop.lock().unwrap().clone();
+            let short = short.lock().unwrap().clone();
+            let unnamed = unnamed.swap(0, Ordering::Relaxed);
             let ev = if failed_polls > 0 {
                 crate::health_event(
                     Source::NetPoll,
@@ -146,11 +223,20 @@ async fn lsof_loop(tx: EventTx, interval: Duration, nettop: NettopProblem) -> an
                     "degraded",
                     format!("{p}: upload sizes are not being measured"),
                 )
+            } else if let Some(p) = short {
+                crate::health_event(
+                    Source::NetPoll,
+                    "degraded",
+                    format!("{p}: connections shorter than 2 s may be missed"),
+                )
             } else {
                 crate::health_event(
                     Source::NetPoll,
                     "ok",
-                    format!("{} open connections", prev.len()),
+                    format!(
+                        "{} open connections, {unnamed} short ones without a program name",
+                        prev.len()
+                    ),
                 )
             };
             failed_polls = 0;
@@ -176,25 +262,10 @@ async fn lsof_loop(tx: EventTx, interval: Duration, nettop: NettopProblem) -> an
             .collect();
         // The first poll reports what's already open, so baselines learn it.
         for c in now.difference(&prev) {
-            let kind = EventKind::NetConnection {
-                proto: if c.proto == "udp" {
-                    NetProto::Udp
-                } else {
-                    NetProto::Tcp
-                },
-                local: Some(c.local.clone()),
-                remote: c.remote.clone(),
-                remote_host: None,
-                state: Some(
-                    if c.proto == "udp" {
-                        "connected"
-                    } else {
-                        "established"
-                    }
-                    .into(),
-                ),
-            };
-            if tx.send(event(c.pid, kind)).await.is_err() {
+            if !shared.lock().unwrap().first(c, now_ms()) {
+                continue; // already reported from its opening packet
+            }
+            if tx.send(event(c.pid, connection(c))).await.is_err() {
                 return Ok(());
             }
         }
@@ -204,8 +275,14 @@ async fn lsof_loop(tx: EventTx, interval: Duration, nettop: NettopProblem) -> an
 
 fn nettop_command(interval: Duration) -> Command {
     let secs = interval.as_secs().max(1).to_string();
-    let mut c = Command::new("/usr/bin/nettop");
+    // Through script(1), which gives it a terminal. Into a pipe, nettop saves
+    // up 16 KB before writing anything: sizes came up to half a minute late,
+    // after the window that ties an upload to the secret read before it.
+    let mut c = Command::new("/usr/bin/script");
     c.args([
+        "-q",
+        "/dev/null",
+        "/usr/bin/nettop",
         "-P",
         "-d",
         "-L",
@@ -229,7 +306,8 @@ fn nettop_command(interval: Duration) -> Command {
 async fn nettop_loop(
     tx: EventTx,
     interval: Duration,
-    problem: NettopProblem,
+    problem: Problem,
+    shared: &Mutex<Shared>,
 ) -> anyhow::Result<()> {
     let mut child = nettop_command(interval).spawn()?;
     let stdout = child
@@ -242,32 +320,51 @@ async fn nettop_loop(
     // later blocks are deltas. Skip the first so old traffic isn't "new".
     let mut headers = 0;
     let interval_ms = interval.as_millis() as u64;
-    while let Some(line) = lines.next_line().await? {
-        if line.starts_with(',') {
-            headers += 1;
-            continue;
+    let (held, mut waiting) = tokio::sync::mpsc::channel::<(tokio::time::Instant, Event)>(10_000);
+    let forward = async move {
+        while let Some((due, ev)) = waiting.recv().await {
+            tokio::time::sleep_until(due).await;
+            if tx.send(ev).await.is_err() {
+                return;
+            }
         }
-        if headers < 2 {
-            continue;
+    };
+    let read = async move {
+        while let Some(line) = lines.next_line().await? {
+            let line = line.trim_end(); // a terminal ends lines with \r\n
+            if line.starts_with(',') {
+                headers += 1;
+                continue;
+            }
+            if headers < 2 {
+                continue;
+            }
+            if problem.lock().unwrap().is_some() {
+                *problem.lock().unwrap() = None;
+            }
+            let Some((pid, bytes_in, bytes_out)) = parse_nettop_line(line) else {
+                continue;
+            };
+            if pid == own || (bytes_in == 0 && bytes_out == 0) {
+                continue;
+            }
+            if bytes_out > 0 {
+                shared.lock().unwrap().nettop(pid, now_ms());
+            }
+            let kind = EventKind::NetBytes {
+                bytes_in,
+                bytes_out,
+                interval_ms,
+            };
+            let due = tokio::time::Instant::now() + crate::flows::HOLD_SIZES;
+            if held.send((due, event(pid, kind))).await.is_err() {
+                break;
+            }
         }
-        if problem.lock().unwrap().is_some() {
-            *problem.lock().unwrap() = None;
-        }
-        let Some((pid, bytes_in, bytes_out)) = parse_nettop_line(&line) else {
-            continue;
-        };
-        if pid == own || (bytes_in == 0 && bytes_out == 0) {
-            continue;
-        }
-        let kind = EventKind::NetBytes {
-            bytes_in,
-            bytes_out,
-            interval_ms,
-        };
-        if tx.send(event(pid, kind)).await.is_err() {
-            break;
-        }
-    }
+        anyhow::Ok(())
+    };
+    let (res, ()) = tokio::join!(read, forward);
+    res?;
     child.wait().await?;
     anyhow::bail!("nettop exited")
 }
@@ -304,12 +401,39 @@ impl Sensor for NetPollSensor {
         let interval = self.interval;
         tokio::spawn(async move {
             let bytes_tx = tx.clone();
-            let problem: NettopProblem = Arc::new(Mutex::new(None));
+            let shared: Arc<Mutex<Shared>> = Arc::default();
+            let problem: Problem = Arc::default();
+            let short: Problem = Arc::default();
+            let unnamed: Arc<AtomicU64> = Arc::default();
+            let (tx2, shared2, short2, unnamed2) =
+                (tx.clone(), shared.clone(), short.clone(), unnamed.clone());
+            let flows = tokio::spawn(async move {
+                let mut backoff = Duration::from_secs(1);
+                loop {
+                    let started = std::time::Instant::now();
+                    if let Err(e) = flows_loop(&tx2, &shared2, &short2, &unnamed2).await {
+                        tracing::warn!(error = %e, "watching short connections stopped; restarting in {backoff:?}");
+                        *short2.lock().unwrap() = Some(format!("tcpdump stopped ({e})"));
+                    }
+                    if tx2.is_closed() {
+                        return;
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = if started.elapsed() > Duration::from_secs(300) {
+                        Duration::from_secs(1)
+                    } else {
+                        (backoff * 2).min(Duration::from_secs(60))
+                    };
+                }
+            });
+            let shared3 = shared.clone();
             let p2 = problem.clone();
             let nettop = tokio::spawn(async move {
                 let mut backoff = Duration::from_secs(1);
                 loop {
-                    if let Err(e) = nettop_loop(bytes_tx.clone(), interval, p2.clone()).await {
+                    if let Err(e) =
+                        nettop_loop(bytes_tx.clone(), interval, p2.clone(), &shared3).await
+                    {
                         if bytes_tx.is_closed() {
                             return;
                         }
@@ -320,8 +444,9 @@ impl Sensor for NetPollSensor {
                     backoff = (backoff * 2).min(Duration::from_secs(60));
                 }
             });
-            let res = lsof_loop(tx, interval, problem).await;
+            let res = lsof_loop(tx, interval, problem, short, unnamed, shared).await;
             nettop.abort();
+            flows.abort();
             res
         })
     }
@@ -336,7 +461,12 @@ mod tests {
     async fn nettop_does_not_spin() {
         let child = nettop_command(Duration::from_secs(2)).spawn().unwrap();
         tokio::time::sleep(Duration::from_secs(4)).await;
-        let pid = child.id().expect("still running").to_string();
+        let script = child.id().expect("still running").to_string();
+        let out = std::process::Command::new("/usr/bin/pgrep")
+            .args(["-P", &script])
+            .output()
+            .unwrap();
+        let pid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         let out = std::process::Command::new("/bin/ps")
             .args(["-o", "time=", "-p", &pid])
             .output()
@@ -346,6 +476,46 @@ mod tests {
         let (min, sec) = time.rsplit_once(':').expect("still running");
         let used = min.parse::<f64>().unwrap() * 60.0 + sec.parse::<f64>().unwrap();
         assert!(used < 2.0, "nettop used {used} s of CPU in 4 s");
+    }
+
+    /// Into a plain pipe, nettop's reports came up to half a minute late.
+    #[tokio::test]
+    async fn nettop_reports_on_time_and_stops_with_us() {
+        let mut child = nettop_command(Duration::from_secs(1)).spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut blocks = 0;
+        let three = async {
+            while blocks < 3 {
+                let l = lines.next_line().await.unwrap().expect("still running");
+                blocks += usize::from(l.starts_with(','));
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), three)
+            .await
+            .expect("three reports within 10 s");
+        let script = child.id().unwrap().to_string();
+        let children = || {
+            let out = std::process::Command::new("/usr/bin/pgrep")
+                .args(["-P", &script])
+                .output();
+            String::from_utf8_lossy(&out.unwrap().stdout)
+                .trim()
+                .to_owned()
+        };
+        let nettop = children();
+        assert!(!nettop.is_empty());
+        drop(lines);
+        drop(child); // killed, as when Leakky stops
+        for _ in 0..50 {
+            let alive = std::process::Command::new("/bin/ps")
+                .args(["-p", &nettop])
+                .output();
+            if !alive.unwrap().status.success() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("nettop {nettop} is still running");
     }
 
     #[test]

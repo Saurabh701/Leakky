@@ -1,12 +1,12 @@
-//! Desktop notifications for serious new alerts (ARCHITECTURE §8: osascript
-//! as the console user; v2 will use UNUserNotificationCenter).
+//! Desktop notifications for serious new alerts (ARCHITECTURE §8).
 //!
 //! - The daemon is root, and a root process can't post to the user's
-//!   Notification Centre, so `osascript` runs as the person at the screen
-//!   (`launchctl asuser` + `sudo -u`).
+//!   Notification Centre, so Leakky.app does it as the person at the screen
+//!   (`launchctl asuser` + `sudo -u`). A click then opens the alert.
+//! - Without the app, `osascript` shows it. macOS credits that to Script
+//!   Editor, which is what a click opens.
 //! - Alert text contains attacker-influenced names (programs, extensions).
-//!   It is passed to AppleScript as *arguments* (`on run argv`), never
-//!   spliced into the script, so it can't inject AppleScript.
+//!   It is only ever passed as data, never spliced into a script.
 //! - No file paths or other details: notifications can show on the lock
 //!   screen. Title + program name only; the dashboard has the rest.
 //! - Only a *new* alert notifies (not every repeat of it), never a muted one,
@@ -18,6 +18,11 @@ use lk_schema::{Actor, Finding, Severity, TsMs};
 use lk_store::Recorded;
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 pub const MAX_PER_WINDOW: usize = 3;
 pub const WINDOW_MS: i64 = 10 * 60_000;
@@ -28,6 +33,8 @@ pub struct Note {
     pub title: String,
     pub subtitle: String,
     pub body: String,
+    /// The alert a click opens; None for the list of alerts.
+    pub alert_id: Option<i64>,
 }
 
 pub struct Notifier {
@@ -158,6 +165,7 @@ impl Notifier {
                 ),
                 180,
             ),
+            alert_id: rec.alert_id,
         })
     }
 
@@ -178,30 +186,50 @@ impl Notifier {
                 format!("{n} more serious alerts need a look")
             },
             body: "Open the Leakky dashboard to see them.".into(),
+            alert_id: None,
         })
     }
 }
 
-/// The AppleScript: all text arrives as arguments, never as script source.
-const SCRIPT: [&str; 3] = [
-    "on run argv",
-    "display notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv) sound name \"Basso\"",
-    "end run",
-];
+/// Shows a notification from the JSON on its input. The text is never part of
+/// the script, so it can't inject code, nor of the arguments: there, "saved
+/// passwords" would match LK-EXEC-004 (fake password prompts).
+const SCRIPT: &str = r#"ObjC.import("Foundation");
+const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+const n = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)));
+const app = Application.currentApplication();
+app.includeStandardAdditions = true;
+app.displayNotification(n.body, { withTitle: n.title, subtitle: n.subtitle, soundName: "Basso" });"#;
 
-/// The command that shows `n` for the user `uid` (runs as that user).
-pub fn command(n: &Note, uid: u32) -> std::process::Command {
+const APP: &str = "/Applications/Leakky.app";
+
+/// Is this the installed Leakky.app, in a version that posts notifications?
+/// Admins can put things in /Applications without a password, so a stand-in
+/// that swallows alerts is told apart by its owner: ours belongs to root.
+fn app_can_post(app: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let ours = [
+        "",
+        "Contents/Info.plist",
+        "Contents/MacOS/Leakky",
+        "Contents",
+        "Contents/MacOS",
+    ]
+    .iter()
+    .all(|p| {
+        std::fs::symlink_metadata(app.join(p))
+            .is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0 && !m.is_symlink())
+    });
+    ours && std::fs::read_to_string(app.join("Contents/Info.plist"))
+        .is_ok_and(|s| s.contains("<key>LeakkyPostsNotifications</key>"))
+}
+
+/// `program`, run as the user `uid` in their session.
+fn as_user(uid: u32, program: &str) -> std::process::Command {
     let mut c = std::process::Command::new("/bin/launchctl");
     c.args(["asuser", &uid.to_string(), "/usr/bin/sudo", "-u"])
         .arg(format!("#{uid}"))
-        .arg("/usr/bin/osascript");
-    for line in SCRIPT {
-        c.args(["-e", line]);
-    }
-    c.arg("--")
-        .arg(&n.title)
-        .arg(&n.subtitle)
-        .arg(&n.body)
+        .arg(program)
         .env_clear()
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -209,14 +237,110 @@ pub fn command(n: &Note, uid: u32) -> std::process::Command {
     c
 }
 
-/// Show it without blocking the daemon (a hung osascript only costs a thread).
-pub fn send(n: Note, uid: u32) {
-    std::thread::spawn(move || match command(&n, uid).status() {
-        Ok(s) if s.success() => {
-            tracing::info!(subtitle = %n.subtitle, "desktop notification shown")
+/// Has Leakky.app show `n`; it writes "posted" to `answer`. Through `open`,
+/// not directly: a program we start ourselves would share the monitor's Full
+/// Disk Access. `-W`: until it has quit.
+fn app_command(n: &Note, uid: u32, answer: &Path) -> std::process::Command {
+    let mut c = as_user(uid, "/usr/bin/open");
+    c.args(["-g", "-n", "-W", "--stdout"])
+        .arg(answer)
+        .args([APP, "--args", "--notify"])
+        .args([&n.title, &n.subtitle, &n.body])
+        .args(n.alert_id.map(|id| id.to_string()));
+    c
+}
+
+/// Longer than the app gives itself.
+const APP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Show `n` with Leakky.app, or say why it didn't work.
+fn show_with_app(n: &Note, uid: u32) -> anyhow::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Only root can create files here. The user may write to this one, but not
+    // swap it for something else, and we read it through our own handle.
+    let answer = PathBuf::from(format!(
+        "/var/run/leakky-note-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&answer)?;
+    let res = std::os::unix::fs::fchown(&file, Some(uid), None)
+        .map_err(Into::into)
+        .and_then(|()| ask(app_command(n, uid, &answer), &file, APP_TIMEOUT));
+    let _ = std::fs::remove_file(&answer);
+    res
+}
+
+/// Run `c` and look for "posted" in `file`, which it writes to.
+fn ask(
+    mut c: std::process::Command,
+    mut file: &std::fs::File,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let mut child = c.spawn()?;
+    while child.try_wait()?.is_none() {
+        if started.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("no answer");
         }
-        Ok(s) => tracing::warn!(status = %s, "desktop notification failed"),
-        Err(e) => tracing::warn!(error = %e, "desktop notification failed"),
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut got = [0; 6];
+    file.seek(SeekFrom::Start(0))?;
+    anyhow::ensure!(
+        file.read_exact(&mut got).is_ok() && &got == b"posted",
+        "not allowed to notify, or it failed"
+    );
+    Ok(())
+}
+
+/// Shows a notification without the app; `show_with_script` feeds it.
+fn script_command(uid: u32) -> std::process::Command {
+    let mut c = as_user(uid, "/usr/bin/osascript");
+    c.args(["-l", "JavaScript", "-e", SCRIPT])
+        .stdin(std::process::Stdio::piped());
+    c
+}
+
+fn script_input(n: &Note) -> String {
+    serde_json::json!({"title": n.title, "subtitle": n.subtitle, "body": n.body}).to_string()
+}
+
+fn show_with_script(mut c: std::process::Command, n: &Note) -> anyhow::Result<()> {
+    let mut child = c.spawn()?;
+    if let Some(mut input) = child.stdin.take() {
+        input.write_all(script_input(n).as_bytes())?;
+    }
+    let s = child.wait()?;
+    anyhow::ensure!(s.success(), "osascript: {s}");
+    Ok(())
+}
+
+/// Show it without blocking the daemon (a hung helper only costs a thread).
+pub fn send(n: Note, uid: u32) {
+    std::thread::spawn(move || {
+        if app_can_post(Path::new(APP)) {
+            match show_with_app(&n, uid) {
+                Ok(()) => {
+                    tracing::info!(subtitle = %n.subtitle, "desktop notification shown by Leakky.app");
+                    return;
+                }
+                Err(e) => {
+                    tracing::info!(error = %e, "Leakky.app didn't show the notification; using osascript")
+                }
+            }
+        }
+        match show_with_script(script_command(uid), &n) {
+            Ok(()) => tracing::info!(subtitle = %n.subtitle, "desktop notification shown"),
+            Err(e) => tracing::warn!(error = %e, "desktop notification failed"),
+        }
     });
 }
 
@@ -351,6 +475,20 @@ mod tests {
     }
 
     #[test]
+    fn only_the_installed_app_is_trusted_to_post() {
+        let app = std::env::temp_dir().join(format!("leakky-app-{}", std::process::id()));
+        let app = app.as_path();
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/Leakky"), "").unwrap();
+        let plist = include_str!("../../../macos/app/Info.plist");
+        assert!(plist.contains("<key>LeakkyPostsNotifications</key><true/>"));
+        std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+        assert!(!app_can_post(app), "complete, but not owned by root");
+        assert!(!app_can_post(Path::new("/Applications/Missing.app")));
+        let _ = std::fs::remove_dir_all(app);
+    }
+
+    #[test]
     fn hostile_names_stay_arguments() {
         let mut n = Notifier::new(Some(Severity::Critical));
         let mut evil = f(Severity::Critical);
@@ -362,15 +500,53 @@ mod tests {
             .on_finding(&evil, &rec(true, false), &json!({}), 0, true)
             .unwrap();
         assert!(!note.body.contains('\n'), "control characters removed");
-        let c = command(&note, 501);
-        let args: Vec<String> = c
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        // the script is fixed; the hostile name is only ever a separate argument after "--"
-        let dash = args.iter().position(|a| a == "--").unwrap();
-        assert!(args[..dash].iter().all(|a| !a.contains("rm -rf")));
-        assert!(args[dash + 1..].iter().any(|a| a.contains("rm -rf")));
-        assert_eq!(&args[..5], ["asuser", "501", "/usr/bin/sudo", "-u", "#501"]);
+        let args = |c: std::process::Command| -> Vec<String> {
+            c.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        // the app gets it as one argument, with the alert to open
+        let app = args(app_command(&note, 501, Path::new("/x")));
+        let at = app.iter().position(|a| a == "--notify").unwrap();
+        assert_eq!(
+            app[at + 1..],
+            [&note.title, &note.subtitle, &note.body, "1"]
+        );
+        assert!(app[..at].iter().all(|a| !a.contains("rm -rf")));
+        // osascript gets it as input: its arguments never change
+        let script = args(script_command(501));
+        assert_eq!(
+            &script[..5],
+            ["asuser", "501", "/usr/bin/sudo", "-u", "#501"]
+        );
+        assert!(
+            !script.join(" ").to_lowercase().contains("password"),
+            "would look like a fake password prompt (LK-EXEC-004)"
+        );
+        let input: Value = serde_json::from_str(&script_input(&note)).unwrap();
+        assert_eq!(input["body"], note.body);
+    }
+
+    #[test]
+    fn a_notification_counts_only_once_the_app_says_so() {
+        let path = std::env::temp_dir().join(format!("leakky-answer-{}", std::process::id()));
+        let run = |script: &str, timeout| {
+            let _ = std::fs::remove_file(&path);
+            let file = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            let mut c = std::process::Command::new("/bin/sh");
+            c.args(["-c", script, "sh"]).arg(&path);
+            ask(c, &file, timeout)
+        };
+        let long = Duration::from_secs(10);
+        assert!(run("echo posted >> \"$1\"", long).is_ok());
+        assert!(run("exit 0", long).is_err(), "opened, but said nothing");
+        assert!(run("echo nope > \"$1\"", long).is_err());
+        assert!(run("sleep 5", Duration::from_millis(100)).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }

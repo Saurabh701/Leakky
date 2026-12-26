@@ -52,6 +52,9 @@ enum DevHooks {
         check("system files count as root-only", Monitor.onlyRootCanChange("/usr/bin/true"))
         check("files you can change don't", !Monitor.onlyRootCanChange(Bundle.main.executablePath!)
             && !Monitor.onlyRootCanChange("/usr/bin/missing"))
+        let note = Note(arguments: ["Leakky", "--notify", "T", "S", "--notify; $(x)", "7"])
+        check("a notification's text stays text", note?.text == "--notify; $(x)" && note?.alert == 7, note as Any)
+        check("a normal start isn't a notification", Note(arguments: ["Leakky"]) == nil && Note(arguments: ["Leakky", "--notify"]) == nil)
         // The test dashboard runs as you, exactly like an impostor would.
         if case .other = Monitor.owner(of: port) { check("a real program running as you isn't trusted", true) } else {
             check("a real program running as you isn't trusted", false, Monitor.owner(of: port))
@@ -85,10 +88,12 @@ enum DevHooks {
 
         app.base = URL(string: "http://127.0.0.1:\(port)/")!
         app.verifyOwner = false
-        app.check()
+        app.openAlerts(3) // clicked while the page isn't there yet
+        app.window.setFrameOrigin(NSPoint(x: -5000, y: -5000))
         for _ in 0..<50 where app.web.isHidden { await sleep(0.1) }
         await sleep(0.8)
         check("page opens signed out", await js("return !$('signin').hidden") as? Bool == true)
+        check("a clicked alert waits for the page", await js("return location.hash") as? String == "#/alerts/3", app.web.url as Any)
         app.check()
         await sleep(0.3)
         check("the menu bar offers sign-in", app.statusLine.title == "Sign in to see alerts" && !app.signInItem.isHidden, app.statusLine.title)
@@ -102,6 +107,24 @@ enum DevHooks {
         app.check()
         await sleep(0.5)
         check("menu bar says what Home says", app.statusLine.title == "Act now" && app.signInItem.isHidden, app.statusLine.title)
+        let story = await js("return location.hash + ' ' + (document.querySelector('#story .story-title')?.textContent || '')") as? String ?? ""
+        check("the alert is shown after signing in", story.hasPrefix("#/alerts/3 ") && story.count > 12, story)
+        // A click on an alert the open page hasn't heard of yet, last left on
+        // another tab: the page must fetch it and switch, not call it removed.
+        _ = await js("""
+            location.hash = '#/alerts'; await new Promise((r) => setTimeout(r, 50));
+            const d = state.data;
+            for (const k of ['alerts', 'attention', 'muted', 'done']) d[k] = d[k].filter((a) => a.id !== 3);
+            state.alertTab = 'ack'; paint(true); return 1
+            """)
+        app.openAlerts(3)
+        await sleep(0.6)
+        let fresh = await js("return state.alertTab + ' ' + (document.querySelector('#story .story-title')?.textContent || 'missing')") as? String ?? ""
+        check("a brand-new alert opens too", fresh == "open " + story.dropFirst("#/alerts/3 ".count), fresh)
+        app.openAlerts(nil)
+        await sleep(0.5)
+        check("a summary opens the list of alerts", await js("return location.hash") as? String == "#/alerts")
+        _ = await js("location.hash = '#/home'; return 1")
         app.checkStale(now: app.lastAnswer.addingTimeInterval(AppDelegate.staleAfter + 1))
         check("old news isn't shown as current", app.statusLine.title == "No recent news from Leakky", app.statusLine.title)
         // The page must ask only when the app has checked the server.

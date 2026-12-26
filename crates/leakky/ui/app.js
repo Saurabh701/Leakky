@@ -514,6 +514,12 @@ async function appTick() {
   return appStatus();
 }
 
+/** The app calls this when a notification was clicked. */
+async function appOpen(page) {
+  await refresh(true); // the alert may be newer than what's on screen
+  location.hash = page;
+}
+
 /** What the menu bar shows. Never claims more than Home does. */
 function appStatus() {
   if (!$("signin").hidden) return { state: "signed-out", title: "Signed out", urgent: false };
@@ -1149,6 +1155,8 @@ async function refresh(resetEvents) {
     state.apps = apps;
     state.lastOk = Date.now();
     state.mode = health.mode;
+    const { id } = route();
+    const known = id == null || (state.data && tabOf(state.data, id));
     const rank = (s) => SEVS.length - SEVS.indexOf(s);
     state.data = {
       health, sum, tl, alerts, actors, kinds, notes, history, week,
@@ -1158,6 +1166,8 @@ async function refresh(resetEvents) {
       blind: blindSensors(health),
       offline: false,
     };
+    // A link can arrive before its alert does: show the tab it turned up in.
+    if (!known) state.alertTab = tabOf(state.data, id) || state.alertTab;
     signedOut(false);
     trackNew(state.data.attention);
     paint();

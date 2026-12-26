@@ -332,13 +332,19 @@ args redaction (regex for common token shapes: `ghp_`, `sk-`, `AKIA`, JWTs,
 - "Hide private details" blurs text on the page for screenshots. It isn't a security control.
 - `crates/leakky/tests/ui/` checks every page in a real browser against the bundled scenarios.
 
-Notifications (`notify.rs`): `osascript` run as the console user (`launchctl asuser` +
-`sudo -u`), since a root process can't post to the user's Notification Centre;
-`UNUserNotificationCenter` from the menu-bar app in v2.
+Notifications (`notify.rs`, `macos/app/Notify.swift`): a root process can't post to the user's
+Notification Centre, so the daemon has the console user's session (`launchctl asuser` + `sudo -u`)
+open an invisible second copy of Leakky.app, which posts one with `UNUserNotificationCenter` and
+quits. A click opens Leakky at that alert.
+- The app answers "posted"; without that answer within 10 s (app missing, too old, crashed, or not
+  allowed to notify) `osascript` shows it. macOS credits those to Script Editor, so a click opens
+  that instead.
+- The app is started through `open`: a direct child would share the daemon's Full Disk Access. It
+  must belong to root, so a stand-in in `/Applications` can't swallow alerts.
 - Default: new **critical** alerts only (`--notify critical|high|off`). Only `new_alert` and
   never muted ones; at most 3 per 10 minutes, the rest summed up as "N more"; with nobody at
   the screen they're held and summed up at the next login.
-- All text reaches AppleScript as `argv`, never as script source (names are attacker-
+- All text travels as data (`argv` for the app, stdin for `osascript`), never as script source (names are attacker-
   influenced). Title and program name only, no paths (lock-screen privacy).
 
 ---
@@ -450,7 +456,7 @@ runs as the user, has no special rights and is not a sensor: quitting it stops n
 
 | Piece | Tech | Replaces |
 |---|---|---|
-| `Leakky.app` (exists, see 9.1; signed) | AppKit | osascript notifications |
+| `Leakky.app` (exists, see 9.1; signed) | AppKit | — |
 | `LeakkyES.systemextension` | EndpointSecurity.framework, `es_mute_path` inverted to sensitive paths, AUTH events available for future blocking | `eslogger` subprocess |
 | `LeakkyNE.systemextension` | `NEFilterDataProvider` (filter-only, `.allow` everything in v2 = monitor mode) | nettop/lsof polling |
 | Core | same Rust daemon, now a launchd daemon inside the app bundle | — |

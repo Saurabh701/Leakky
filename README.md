@@ -132,6 +132,8 @@ macos/build-pkg.sh      # prints where it put Leakky-<version>.pkg; open that fi
 2. Choose **Sign in…** and enter your Mac password. macOS asks for it; Leakky never sees it.
 3. Follow the **Full Disk Access** steps on the page. After every update, switch that access off
    and on again: macOS ties it to the exact build.
+4. **Allow** notifications from Leakky when macOS asks. Clicking one then opens that alert. If you
+   don't, alerts still appear, but under Script Editor's name, and a click opens that instead.
 
 You sign in again after each restart, and at least every 7 days. Until you do, the menu bar says
 "Sign in to see alerts"; the monitoring and the desktop notifications work without it. To remove

@@ -56,9 +56,7 @@ function appDetail(e, d) {
 }
 
 async function loadApp(key) {
-  const last = state.appEvents.get(key);
   const rows = await api(`/api/events?${qs({ range: APP_RANGE, actor: key, min_severity: "low", limit: 40 })}`);
-  if (last && last.length === rows.length && (!rows.length || last[0].id === rows[0].id)) return;
   if (state.appEvents.size > 50) state.appEvents.clear();
   state.appEvents.set(key, rows);
 }

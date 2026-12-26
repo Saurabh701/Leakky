@@ -1203,7 +1203,7 @@ function paint(force) {
   const { now, stats, ...rest } = health;
   const sig = JSON.stringify([
     page, id, key, state.alertTab, WIDE.matches, Math.floor(now / 60e3), rest, d.offline, blind, d.sum, d.tl, d.actors, d.notes, d.history, d.week, d.alerts,
-    state.apps, state.tl && [state.tl.length, state.tl[0] && state.tl[0].id], key && (state.appEvents.get(key) || []).length,
+    state.apps, state.tl && [state.tl.length, state.tl[0] && state.tl[0].id], key && (state.appEvents.get(key) || []).map((e) => [e.id, e.severity]),
     page === "home" ? stats && stats.events : stats && stats.sensors, stats && [stats.needs_access, stats.access_starting], $("page-activity").clientWidth, [...state.newIds], state.showInfo,
   ]);
   if (!force && sig === state.painted) return;

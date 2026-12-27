@@ -19,6 +19,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: This is an Apple silicon machine
+        run: test "$(uname -m)" = arm64
       - name: The tag matches the version
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - name: Rust toolchain

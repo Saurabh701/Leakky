@@ -37,6 +37,7 @@ async function loadDecoys() {
 }
 
 async function changeDecoys(ask, done) {
+  answered();
   let r = null;
   try {
     r = await askDecoys(ask);
@@ -55,8 +56,8 @@ function decoyRow(d) {
   const idle = () => box.replaceChildren(
     button("Replace", () => ask("Remove it and plant a new one?", "Yes, replace", "replace", "Replaced. Leakky starts watching the new one within 10 seconds.")),
     button("Remove", () => ask("Delete this fake file?", "Yes, remove", "remove", "Removed.")));
-  const ask = (question, yes, what, done) => {
-    box.replaceChildren(h("span", { className: "muted", text: question }), button(yes, () => changeDecoys({ do: what, path: d.path }, done), "btn danger"), button("Cancel", idle));
+  const ask = (words, yes, what, done) => {
+    box.replaceChildren(question(words), button(yes, () => changeDecoys({ do: what, path: d.path }, done), "btn danger"), button("Cancel", idle));
     box.querySelector("button").focus();
   };
   idle();

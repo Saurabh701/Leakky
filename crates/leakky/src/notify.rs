@@ -15,6 +15,9 @@
 //!   at most [`MAX_PER_WINDOW`] per [`WINDOW_MS`]; the rest are summed up in
 //!   one "N more" notification. With nobody at the screen they wait, and a
 //!   summary is shown when someone logs in.
+//! - Opened decoys have their own limits ([`MAX_DECOYS_PER_WINDOW`], and
+//!   [`MAX_PER_WINDOW`] for one program), so that a program can't cause a few
+//!   other alerts first and then open a decoy unnoticed.
 
 use lk_schema::{Actor, Finding, Severity, TsMs};
 use lk_store::Recorded;
@@ -27,6 +30,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const MAX_PER_WINDOW: usize = 3;
+/// For all programs together: someone starting many of them can't flood the screen.
+pub const MAX_DECOYS_PER_WINDOW: usize = 10;
 pub const WINDOW_MS: i64 = 10 * 60_000;
 
 /// One notification, ready to show.
@@ -43,11 +48,16 @@ pub struct Notifier {
     /// Lowest severity that notifies; None = off.
     min: Option<Severity>,
     sent: VecDeque<TsMs>,
+    /// The same for opened decoys, with the program.
+    sent_decoys: VecDeque<(TsMs, String)>,
     /// Serious new alerts not shown yet (rate limit, or nobody at the screen).
     held: u32,
     held_worst: Severity,
     /// (program, decoy) pairs already notified about.
     decoys: HashSet<(String, String)>,
+    /// Those of them only counted in `held`: notified about if it happens
+    /// again after the summary.
+    held_decoys: Vec<(String, String)>,
 }
 
 /// The program, in words people recognise (short version of the
@@ -97,28 +107,34 @@ fn clean(s: &str, max: usize) -> String {
     }
 }
 
+/// An entry "from the future" means the clock went back (NTP, manual change):
+/// treat it as expired rather than staying rate-limited.
+fn recent(t: TsMs, now: TsMs) -> bool {
+    (t..t.saturating_add(WINDOW_MS)).contains(&now)
+}
+
 impl Notifier {
     pub fn new(min: Option<Severity>) -> Self {
         Self {
             min,
             sent: VecDeque::new(),
+            sent_decoys: VecDeque::new(),
             held: 0,
             held_worst: Severity::Info,
             decoys: HashSet::new(),
+            held_decoys: vec![],
         }
     }
 
     fn room(&mut self, now: TsMs) -> bool {
-        // An entry "from the future" means the clock went back (NTP, manual
-        // change): treat it as expired rather than staying rate-limited.
-        while self
-            .sent
-            .front()
-            .is_some_and(|t| now - t >= WINDOW_MS || now < *t)
-        {
-            self.sent.pop_front();
-        }
+        self.sent.retain(|t| recent(*t, now));
         self.sent.len() < MAX_PER_WINDOW
+    }
+
+    fn room_for_decoy(&mut self, program: &str, now: TsMs) -> bool {
+        self.sent_decoys.retain(|(t, _)| recent(*t, now));
+        let same = self.sent_decoys.iter().filter(|(_, p)| p == program);
+        same.count() < MAX_PER_WINDOW && self.sent_decoys.len() < MAX_DECOYS_PER_WINDOW
     }
 
     /// A finding was just recorded. Returns the notification to show now, if
@@ -158,18 +174,29 @@ impl Notifier {
             tracing::info!(rule = %f.rule_id, actor = %f.actor.key(), "no desktop notification: {why}");
             return None;
         }
-        if !at_screen || !self.room(now) {
+        let program = f.actor.key();
+        let room = match decoy {
+            Some(_) => self.room_for_decoy(&program, now),
+            None => self.room(now),
+        };
+        if !at_screen || !room {
             self.held += 1;
+            if let Some(d) = decoy.filter(|_| self.held_decoys.len() < 10_000) {
+                self.held_decoys.push((program, d.to_owned()));
+            }
             self.held_worst = self.held_worst.max(f.severity);
             tracing::info!(
                 rule = %f.rule_id,
                 held = self.held,
                 "desktop notification held ({})",
-                if at_screen { "more than 3 in 10 minutes" } else { "nobody at the screen" }
+                if at_screen { "too many in 10 minutes" } else { "nobody at the screen" }
             );
             return None;
         }
-        self.sent.push_back(now);
+        match decoy {
+            Some(_) => self.sent_decoys.push_back((now, program)),
+            None => self.sent.push_back(now),
+        }
         let title = explain[&f.rule_id]["title"].as_str().unwrap_or(&f.title);
         Some(Note {
             title: format!("Leakky · {}", level_word(f.severity)),
@@ -192,6 +219,9 @@ impl Notifier {
             return None;
         }
         let n = std::mem::take(&mut self.held);
+        for d in self.held_decoys.drain(..) {
+            self.decoys.remove(&d);
+        }
         let worst = std::mem::replace(&mut self.held_worst, Severity::Info);
         self.sent.push_back(now);
         Some(Note {
@@ -465,6 +495,71 @@ mod tests {
         assert!(!opens(false, true, "/b"), "muted");
         assert!(opens(false, false, "/b"), "another decoy, same alert");
         assert!(!opens(false, false, "/b"));
+    }
+
+    #[test]
+    fn other_alerts_cant_hold_back_an_opened_decoy() {
+        let mut n = Notifier::new(Some(Severity::Critical));
+        let e = explain();
+        let mut shows = |program: &str, decoy: Option<&str>, now| {
+            let mut f = f(Severity::Critical);
+            f.actor = Actor::AiAgent {
+                name: program.into(),
+            };
+            n.on_finding(&f, &rec(true, false), decoy, &e, now, true)
+                .is_some()
+        };
+        for _ in 0..MAX_PER_WINDOW {
+            assert!(shows("noisy", None, 0));
+        }
+        assert!(!shows("noisy", None, 1), "the usual limit is used up");
+        assert!(shows("noisy", Some("/a"), 2), "a decoy still shows");
+        assert!(shows("noisy", Some("/b"), 3));
+        assert!(shows("noisy", Some("/c"), 4));
+        assert!(!shows("noisy", Some("/d"), 5), "one program has a limit");
+        assert!(shows("thief", Some("/a"), 6), "and can't use up another's");
+
+        // four so far; many programs can't flood the screen either
+        let more = (0..50)
+            .filter(|i| shows(&format!("p{i}"), Some("/a"), 7))
+            .count();
+        assert_eq!(more, MAX_DECOYS_PER_WINDOW - 4);
+        assert!(shows("late", Some("/a"), WINDOW_MS + 7), "room again");
+        let s = n.flush(WINDOW_MS + 8, true).unwrap();
+        assert_eq!(s.subtitle, "46 more serious alerts need a look");
+    }
+
+    #[test]
+    fn a_held_decoy_notifies_again_after_the_summary() {
+        let mut n = Notifier::new(Some(Severity::Critical));
+        let (e, f) = (explain(), f(Severity::Critical));
+        let open = |n: &mut Notifier, decoy, now| {
+            n.on_finding(&f, &rec(false, false), Some(decoy), &e, now, true)
+                .is_some()
+        };
+        for d in ["/a", "/b", "/c"] {
+            assert!(open(&mut n, d, 0));
+        }
+        for i in 1..100 {
+            assert!(!open(&mut n, "/d", i), "over the limit");
+        }
+        let s = n.flush(WINDOW_MS, true).unwrap();
+        assert_eq!(s.subtitle, "1 more serious alert needs a look");
+        assert!(open(&mut n, "/d", WINDOW_MS + 1), "never shown by itself");
+        assert!(!open(&mut n, "/d", WINDOW_MS + 2));
+        assert!(!open(&mut n, "/a", WINDOW_MS + 3), "this one was shown");
+    }
+
+    #[test]
+    fn opened_decoys_leave_the_usual_limit_alone() {
+        let mut n = Notifier::new(Some(Severity::Critical));
+        let (e, f) = (explain(), f(Severity::Critical));
+        for d in ["/a", "/b", "/c"] {
+            let shown = n.on_finding(&f, &rec(true, false), Some(d), &e, 0, true);
+            assert!(shown.is_some());
+        }
+        let upload = n.on_finding(&f, &rec(true, false), None, &e, 1, true);
+        assert!(upload.is_some(), "what was sent afterwards still shows");
     }
 
     #[test]

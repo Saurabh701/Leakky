@@ -109,8 +109,15 @@ fn command_secrets(words: &[&str]) -> Vec<(usize, usize)> {
                 | "openssl" | "redis-cli" | "docker" | "podman" | "ldapsearch") => {
                     (prog, sub) = (p, "");
                 }
-                // A flag's value can come first: `docker -H host login`
-                _ if sub.is_empty() || *w == "login" => sub = w,
+                _ if sub.is_empty() => sub = w,
+                // A flag's value can come first: `docker -H host login`. But
+                // `docker run --name login` isn't a login.
+                "login"
+                    if matches!(prog, "docker" | "podman")
+                        && !matches!(sub, "run" | "create" | "container" | "compose" | "exec") =>
+                {
+                    sub = w
+                }
                 _ => {}
             }
             continue;
@@ -318,6 +325,9 @@ mod tests {
             "sshpass -pSECRET ssh host",
             "security unlock-keychain -p SECRET login.keychain",
             "security add-generic-password -a me -s svc -w SECRET",
+            "security add-generic-password -a login -w SECRET",
+            "security unlock-keychain login -p SECRET",
+            "docker -H host --debug login -p SECRET",
             "security set-key-partition-list -S apple: -s -k SECRET",
             "zip -r -P SECRET a.zip b",
             "7z a -pSECRET a.7z b",
@@ -364,6 +374,7 @@ mod tests {
             "mkdir -p /tmp/a",
             "docker run -p 8080:80 nginx",
             "docker -H host run -p 8080:80 nginx",
+            "docker run --name login -p 8080:80 nginx",
             "curl -o out -fsSL https://x.test/a:b",
             "curl -bu https://x.test",
             "curl -ou https://x.test",

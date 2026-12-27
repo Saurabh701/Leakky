@@ -145,8 +145,11 @@ echo "Installing root-owned copies (sudo may ask for your password)…"
 sudo install -d -o root -g wheel -m 755 "$BIN_DIR"
 # Only replace the binary when it changed: macOS ties the Full Disk Access
 # grant to this exact build, so every new build needs it switched on again.
-if ! sudo cmp -s target/release/leakky "$BIN"; then
-  sudo install -o root -g wheel -m 755 target/release/leakky "$BIN.new"
+signed=$(mktemp -d)/leakky
+install -m 755 target/release/leakky "$signed"
+macos/sign-monitor.sh "$signed"
+if ! sudo cmp -s "$signed" "$BIN"; then
+  sudo install -o root -g wheel -m 755 "$signed" "$BIN.new"
   sudo mv -f "$BIN.new" "$BIN"
   BIN_CHANGED=1
 fi

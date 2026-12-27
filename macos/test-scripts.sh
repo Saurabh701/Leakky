@@ -36,6 +36,25 @@ expect "system folders are safe" "$($folder / /usr /usr/bin "$tmp/missing")" ""
 expect "a folder you own isn't" "$($folder /usr "$tmp")" "$tmp"
 expect "nor is a link" "$($folder "$tmp/link")" "$tmp/link"
 expect "nor is one anybody can write to" "$($folder /private/tmp)" /private/tmp
+# Only the check at the start of preinstall, without the lines that stop Leakky.
+# The helper isn't next to this copy, so the check can't run.
+mkdir "$tmp/alone"
+{ sed '/^launchctl bootout/,$d' macos/pkg/scripts/preinstall; echo 'echo "went on"'; } >"$tmp/alone/preinstall"
+expect "no install when the folder check can't run" "$(bash "$tmp/alone/preinstall" 2>/dev/null || true)" ""
+cp macos/pkg/scripts/unsafe-folder "$tmp/alone/"
+expect "the folder check lets a safe Mac through" "$(bash "$tmp/alone/preinstall" 2>/dev/null || true)" "$(
+  [ -z "$($folder /usr/local /usr/local/libexec /usr/local/libexec/leakky)" ] && echo 'went on' || true)"
+# Other programs can't load their code into the monitor once it's signed
+cat >"$tmp/in.c" <<'C'
+#include <stdio.h>
+__attribute__((constructor)) static void in(void) { puts("INJECTED"); }
+C
+echo 'int main(void) { return 0; }' >"$tmp/main.c"
+cc -dynamiclib -o "$tmp/in.dylib" "$tmp/in.c"
+cc -o "$tmp/monitor" "$tmp/main.c"
+expect "unsigned, code can be loaded into it" "$(DYLD_INSERT_LIBRARIES="$tmp/in.dylib" "$tmp/monitor")" INJECTED
+macos/sign-monitor.sh "$tmp/monitor"
+expect "signed, it can't" "$(DYLD_INSERT_LIBRARIES="$tmp/in.dylib" "$tmp/monitor")" ""
 if awk -f rules/strip-tests.awk rules/default.yaml | grep -q 'event:'; then
   echo "FAIL  attack examples are left in the shipped rules" >&2; exit 1
 fi

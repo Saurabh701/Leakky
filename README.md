@@ -92,7 +92,7 @@ Leakky knows the common ways of typing them, not every one.
 | 🌐 **Website names** | Destinations are shown as names like `github.com`, learned locally from the Mac's own DNS answers and from the name an app sends when opening a secure connection. Leakky never sends a lookup of its own |
 | 📈 **Learning** | Per-program baselines over the first 7 days; new behaviour after that is pointed out |
 | 🖥️ **Dashboard** | Local web page that says first whether anything needs you, then draws each alert as steps (app → SSH key → website). See what each app did and a day-by-day timeline, dismiss or mute with expiry, and check an append-only change history. Light and dark, with a button that blurs private details for screenshots |
-| 🔔 **Notifications** | A desktop notification for each new **Act now** alert, even with the dashboard closed (`--notify high` adds Check soon, `--notify off` turns them off). Never for repeats or muted alerts, at most 3 per 10 minutes, and no file paths, since notifications can show on the lock screen |
+| 🔔 **Notifications** | A desktop notification for each new **Act now** alert, even with the dashboard closed (`--notify high` adds Check soon, `--notify off` turns them off). Never for repeats or muted alerts, at most 3 per 10 minutes (opened decoys have their own limit, so other alerts can't hold them back), and no file paths, since notifications can show on the lock screen |
 
 That's 40 YAML rules (with 104 built-in tests), 5 multi-step sequence detections, and
 per-program baselines. The wallet, password-manager, chat and browser-data rules cover **any**

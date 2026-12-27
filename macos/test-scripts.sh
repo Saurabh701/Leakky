@@ -43,7 +43,33 @@ mkdir "$tmp/alone"
 expect "no install when the folder check can't run" "$(bash "$tmp/alone/preinstall" 2>/dev/null || true)" ""
 cp macos/pkg/scripts/unsafe-folder "$tmp/alone/"
 expect "the folder check lets a safe Mac through" "$(bash "$tmp/alone/preinstall" 2>/dev/null || true)" "$(
-  [ -z "$($folder /usr/local /usr/local/libexec /usr/local/libexec/leakky)" ] && echo 'went on' || true)"
+  [ -z "$($folder)" ] && echo 'went on' || true)"
+# The leakky command is only linked in a folder nobody else can change. Run just
+# that part of both installers, on a folder here, without sudo.
+mkdir -p "$tmp/part/macos/pkg/scripts" "$tmp/bin"
+for f in macos/pkg/scripts/postinstall install.sh; do
+  { echo 'set -euo pipefail; sudo() { "$@"; }; BIN=/usr/local/libexec/leakky/leakky'
+    sed -n '/^# The `leakky` Terminal command/,/^fi # end of the command/p' "$f" | sed "s#/usr/local/bin#$tmp/bin#g"
+  } >"$tmp/part/macos/pkg/scripts/link"
+  link() { (cd "$tmp/part" && bash macos/pkg/scripts/link); }
+  cp macos/pkg/scripts/unsafe-folder "$tmp/part/macos/pkg/scripts/"
+  ln -sfn /old "$tmp/bin/leakky"
+  case $(link) in *"no short command"*) ;; *) echo "FAIL  $f doesn't say why there's no command" >&2; exit 1 ;; esac
+  expect "$f: no command in a folder you can change" "$(ls "$tmp/bin")" ""
+  printf '#!/bin/bash\n' >"$tmp/part/macos/pkg/scripts/unsafe-folder" # as if it were safe
+  link
+  expect "$f: the command in a safe one" "$(readlink "$tmp/bin/leakky")" /usr/local/libexec/leakky/leakky
+  rm "$tmp/bin/leakky"
+  echo mine >"$tmp/bin/leakky"
+  link
+  expect "$f: another program's command is kept" "$(cat "$tmp/bin/leakky")" mine
+  rm "$tmp/bin/leakky"
+done
+# install.sh cleans up its own files when a step fails
+got=$(TMPDIR="$tmp/part" bash -c "set -e; $(sed -n '/^work=/,/^trap /p' install.sh)
+  touch \"\$signed\"; echo \"\$work\"; false" || true)
+expect "install.sh's temporary folder is gone after a failure" "$([ -n "$got" ] && ls -d "$got" 2>/dev/null || true)" ""
+if [ -z "$got" ]; then echo "FAIL  the clean-up test didn't run" >&2; exit 1; fi
 # Other programs can't load their code into the monitor once it's signed
 cat >"$tmp/in.c" <<'C'
 #include <stdio.h>

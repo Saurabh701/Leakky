@@ -245,6 +245,9 @@ the system, then install again. For `/usr/local`:
 sudo chown root:wheel /usr/local && sudo chmod go-w /usr/local
 ```
 
+If only `/usr/local/bin` belongs to your account, Leakky installs, but without the short `leakky`
+command. Use `sudo /usr/local/libexec/leakky/leakky` in its place.
+
 If the message names a link, check where it leads before you change anything.
 
 **Does it watch every app on my Mac?**

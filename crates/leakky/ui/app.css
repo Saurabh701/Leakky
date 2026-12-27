@@ -219,6 +219,7 @@ a.item:hover { background: var(--surface-2); }
 
 /* ---- Decoys ------------------------------------------------------------------ */
 .field { flex: none; width: 220px; max-width: 100%; background: var(--surface-2); border: 1px solid var(--line-2); border-radius: 6px; padding: 5px 8px; }
+.field-row { display: flex; gap: 8px; }
 .decoy .bulk { flex-wrap: wrap; justify-content: flex-end; }
 .decoy .state { white-space: normal; font-size: 13px; }
 .notes-list { margin: 10px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; max-width: 80ch; }

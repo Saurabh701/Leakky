@@ -153,10 +153,13 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum DecoysCmd {
-    /// Create a fake secret in ~/.ssh or ~/.aws and watch it
+    /// Create a fake secret in your home folder and watch it
     Add {
         #[arg(value_enum, default_value_t = decoys::Kind::SshKey)]
         kind: decoys::Kind,
+        /// Where, such as Documents or "Documents/My taxes" (default: Leakky picks)
+        #[arg(long)]
+        folder: Option<String>,
         /// Ask for a file name instead of making one up
         #[arg(long)]
         choose_name: bool,
@@ -326,9 +329,18 @@ async fn main() -> ExitCode {
             DecoysCmd::Helper { uid, gid } => {
                 return ExitCode::from(decoys::run_helper(uid.zip(gid)))
             }
-            DecoysCmd::Add { kind, choose_name } => {
-                decoys::run(&db, decoys::Request::Add { kind, choose_name })
-            }
+            DecoysCmd::Add {
+                kind,
+                folder,
+                choose_name,
+            } => decoys::run(
+                &db,
+                decoys::Request::Add {
+                    kind,
+                    folder,
+                    choose_name,
+                },
+            ),
             DecoysCmd::List => decoys::run(&db, decoys::Request::List),
             DecoysCmd::Remove { numbers, all } => {
                 decoys::run(&db, decoys::Request::Remove { numbers, all })

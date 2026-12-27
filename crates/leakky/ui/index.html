@@ -40,6 +40,7 @@
 
   <div id="pages" hidden>
   <section id="blind" class="blind" role="alert" hidden></section>
+  <section id="no-notify" class="blind" hidden></section>
 
   <div id="page-home" class="page">
     <section id="hero" class="hero" aria-live="polite"></section>
@@ -158,8 +159,29 @@
           <option value="ssh_key">SSH key</option>
           <option value="cloud_login">Cloud login</option>
           <option value="passwords">Password list</option>
+          <option value="bank_details">Bank details</option>
+          <option value="recovery_codes">Recovery codes</option>
+          <option value="wallet_backup">Crypto wallet backup</option>
+          <option value="api_keys">API keys</option>
         </select>
       </label>
+      <label class="set-row">
+        <span><strong>Where should it go?</strong><span class="muted">Somewhere a thief would look.</span></span>
+        <select id="decoy-where" class="field">
+          <option value="">Pick for me</option>
+          <option value="Documents">Documents</option>
+          <option value="Desktop">Desktop</option>
+          <option value="Downloads">Downloads</option>
+          <option value="~">Home folder</option>
+          <option value=".ssh">.ssh (hidden)</option>
+          <option value=".aws">.aws (hidden)</option>
+          <option value="other">Another folder…</option>
+        </select>
+      </label>
+      <div id="decoy-other" class="set-row" hidden>
+        <label for="decoy-folder"><strong>Which folder?</strong><span class="muted">In your home folder, such as Documents/Taxes.</span></label>
+        <span class="field-row"><input id="decoy-folder" class="field" type="text" maxlength="600" autocomplete="off" autocapitalize="off" spellcheck="false"></span>
+      </div>
       <label class="set-row">
         <span><strong>File name</strong><span class="muted">Leave it empty and Leakky makes up an ordinary-looking one.</span></span>
         <input id="decoy-name" class="field" type="text" maxlength="64" placeholder="Made up for you" autocomplete="off" autocapitalize="off" spellcheck="false">
@@ -169,7 +191,8 @@
     <details class="block fold">
       <summary><h2>Good to know</h2></summary>
       <ul class="notes-list">
-        <li>Decoys go in your <code>.ssh</code> or <code>.aws</code> folder, only if you already have it. Nothing is ever replaced.</li>
+        <li>Only you can choose where they go. Nothing is ever replaced, and no folder is created.</li>
+        <li>Folders that iCloud or Dropbox copies are refused: Leakky can't watch your other devices. So are git projects, where a decoy could get published.</li>
         <li>Keep the names to yourself. After an alert, replace that decoy, because its name may now be known.</li>
         <li>A backup, search or antivirus program may open one. In that alert, choose that it's normal for that program.</li>
         <li>Opening one with Finder, TextEdit or another Apple app doesn't set it off.</li>

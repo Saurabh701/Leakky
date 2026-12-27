@@ -224,12 +224,14 @@
     const mine = [];
     const asks = [];
     let fresh = false;
+    let lastFolder;
     send = async (path, ask) => {
       asks.push(`${path} ${ask.do}`);
       if (!fresh) throw new NeedsFreshSignin("");
       if (ask.name === "id_rsa") throw Object.assign(new Error("x"), { said: "a tool could look for that name" });
       const i = mine.findIndex((d) => d.path === ask.path);
       if (i >= 0) mine.splice(i, 1);
+      lastFolder = ask.folder;
       const added = ask.do === "add" || ask.do === "replace" ? `/Users/dev/.ssh/${ask.name || "made-up.pem"}` : null;
       if (added) mine.push({ path: added, kind: ask.kind || "ssh_key", planted_at: Date.now(), gone: false });
       return { decoys: [...mine], added, left: false };
@@ -258,6 +260,19 @@
       $("decoy-go").click();
       check("a planted decoy is listed", await until(() => text("#decoy-list strong") === "~/.ssh/old-nas.pem" && $("decoy-name").value === ""), text("#decoy-list"));
       check("the message doesn't name it", text("#toast").startsWith("Planted") && !text("#toast").includes("nas"), text("#toast"));
+      check("Leakky picks the folder unless you do", lastFolder === null, lastFolder);
+      $("decoy-where").value = "other";
+      $("decoy-where").dispatchEvent(new Event("change"));
+      check("another folder can be typed", !$("decoy-other").hidden, "hidden");
+      const sent = asks.length;
+      $("decoy-go").click();
+      check("an empty folder isn't sent", asks.length === sent, asks.length);
+      $("decoy-folder").value = "Documents/Taxes";
+      $("decoy-go").click();
+      check("the typed folder is sent", await until(() => lastFolder === "Documents/Taxes" && !$("decoy-go").disabled), lastFolder);
+      mine.pop();
+      await loadDecoys();
+      paint(true);
       setBlur(true);
       check("blur hides decoy names", $$("#decoy-list strong .private").length === 1, text("#decoy-list"));
       setBlur(false);

@@ -135,7 +135,7 @@ macos/build-pkg.sh      # prints where it put Leakky-<version>.pkg; open that fi
 3. Follow the **Full Disk Access** steps on the page. After every update, switch that access off
    and on again: macOS ties it to the exact build.
 4. **Allow** notifications from Leakky when macOS asks. Clicking one then opens that alert. If you
-   don't, alerts still appear, but under Script Editor's name, and a click opens that instead.
+   don't, nothing pops up: alerts are only listed in Leakky, which reminds you about it.
 
 You sign in again after quitting the app, after each restart, and at least every 7 days. Until you
 do, the menu bar says "Sign in to see alerts"; the monitoring and the desktop notifications work without it. To remove
@@ -301,14 +301,17 @@ looking through your files, and you get an "Act now" alert. They're off until yo
 app's **Decoys** tab (it asks for your password) or in Terminal:
 
 ```sh
-sudo leakky decoys add                # a fake SSH key (or: cloud-login, passwords)
+sudo leakky decoys add                # a fake SSH key (or: passwords, bank-details, wallet-backup, …)
+sudo leakky decoys add passwords --folder "Documents/My taxes"
 sudo leakky decoys list
 sudo leakky decoys remove 1           # or --all; a file that changed since is left alone
 ```
 
 Leakky makes up an ordinary-looking name (`--choose-name` asks you for one) and random contents that
-work nowhere. The file goes in `~/.ssh` or `~/.aws`, only if you have that folder, and never replaces
-anything. The list of decoys is readable only with your password, and notifications and
+work nowhere. The file can go anywhere in your home folder except `~/Library`, git projects (it could
+get published) and folders copied to the cloud (Leakky can't watch your other devices). It never
+replaces anything. macOS records when each file last changed, which no program can fake, so a careful
+thief could notice that an old-looking decoy was planted recently. The list of decoys is readable only with your password, and notifications and
 `sudo leakky export` leave the names out. A program running as you can still see the files, just not
 which are fake. Backup, search or antivirus programs may set one off: mark those "normal". Leakky
 doesn't count Apple's own services and apps (Spotlight, Finder, TextEdit), and can't see a file being

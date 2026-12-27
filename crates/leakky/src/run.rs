@@ -528,6 +528,7 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                         bundles.ensure(&mut pl.engine.resolver, exe);
                     }
                 }
+                let decoy = pl.engine.decoy_opened(&ev);
                 // A store error (e.g. disk full) must not stop monitoring:
                 // that would let anything that fills the disk switch us off.
                 let h = match pl.handle(ev) {
@@ -567,7 +568,7 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                     // not from the 10 s tick: after a fast user switch, a
                     // stale uid would show the alert to the previous user.
                     let at_screen = lk_sensors::console_uid();
-                    if let Some(n) = notifier.on_finding(&f, &rec, &titles, now_ms(), at_screen.is_some()) {
+                    if let Some(n) = notifier.on_finding(&f, &rec, decoy.as_deref().filter(|_| f.rule_id == lk_engine::DECOY_RULE), &titles, now_ms(), at_screen.is_some()) {
                         if let Some(uid) = at_screen {
                             crate::notify::send(n, uid);
                         }

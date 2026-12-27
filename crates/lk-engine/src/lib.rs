@@ -338,12 +338,19 @@ impl Engine {
         self.own_exe = own_exe;
     }
 
-    /// Is this event a program opening a decoy?
-    fn opens_decoy(&self, ev: &Event) -> bool {
+    /// Which decoy this event opens, if it opens one.
+    pub fn decoy_opened(&self, ev: &Event) -> Option<String> {
         let EventKind::FileOpen { path, .. } = &ev.kind else {
-            return false;
+            return None;
         };
-        !self.decoys.is_empty() && self.decoys.contains(&decoy_key(path))
+        if self.decoys.is_empty() {
+            return None;
+        }
+        Some(decoy_key(path)).filter(|k| self.decoys.contains(k))
+    }
+
+    fn opens_decoy(&self, ev: &Event) -> bool {
+        self.decoy_opened(ev).is_some()
     }
 
     /// `leakky decoys …` itself: by program and command, so running another

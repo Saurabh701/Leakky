@@ -83,6 +83,31 @@ pub fn create_only(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Names of `path`'s extended attributes; none if they can't be read.
+/// Doesn't follow a link.
+#[allow(unsafe_code)]
+pub fn xattr_names(path: &Path) -> Vec<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return vec![];
+    };
+    let mut buf = vec![0u8; 16 * 1024];
+    // SAFETY: `p` is NUL-terminated, and `buf` is as long as we say.
+    let n = unsafe {
+        libc::listxattr(
+            p.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    buf.truncate(usize::try_from(n).unwrap_or(0));
+    buf.split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
+}
+
 /// Open an ordinary file for reading. Refuses links, folders and devices,
 /// and doesn't wait on a pipe.
 pub fn open_regular(path: &Path) -> io::Result<File> {

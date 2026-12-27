@@ -41,6 +41,7 @@ const state = {
   appEvents: new Map(), // actor key → its recent flagged events
   tl: null, // Activity's day-by-day events, newest first
   tlMore: false,
+  canNotify: true, // only the app knows better
   decoys: null, // the Decoys page's list, only while it's open
   newIds: new Set(),
   knownIds: new Set(),
@@ -527,7 +528,9 @@ async function appSignIn(nonce) {
 
 /** The app calls this after checking that this page's server is really
  *  Leakky. In the app nothing else refreshes on a timer. */
-async function appTick() {
+async function appTick(canNotify) {
+  state.canNotify = canNotify !== false;
+  if (state.data) renderNoNotify();
   if ($("signin").hidden && !(state.data && state.mode !== "live")) await refresh();
   return appStatus();
 }
@@ -617,6 +620,22 @@ function blindHint(blind) {
   if (sensors)
     parts.push("A sensor problem usually clears by itself within a minute. If it stays, restart Leakky. If that doesn't help, a macOS update may have changed something, or Leakky's Full Disk Access permission was switched off (System Settings → Privacy & Security → Full Disk Access).");
   return parts.join(" ");
+}
+
+/** In the app: say so when macOS keeps its notifications from showing. */
+function renderNoNotify() {
+  const el = $("no-notify");
+  el.hidden = !APP || state.canNotify || lsGet("lk.noNotifyOk", false);
+  if (el.hidden) return;
+  el.replaceChildren(
+    h("div", { className: "v-icon", "aria-hidden": "true", text: "!" }),
+    h("div", {},
+      h("h2", { text: "macOS isn't letting Leakky notify you" }),
+      h("p", { text: "Leakky still watches and lists alerts here, but nothing pops up when something serious happens." }),
+      h("div", { className: "bulk" },
+        appButton("Allow notifications…", "allow-notifications", true),
+        h("button", { type: "button", className: "btn", text: "Don't warn me again", onclick: () => { lsSet("lk.noNotifyOk", true); renderNoNotify(); } }))),
+  );
 }
 
 function renderBlind(blind) {
@@ -1237,7 +1256,7 @@ function paint(force) {
   const { now, stats, ...rest } = health;
   const sig = JSON.stringify([
     page, id, key, state.alertTab, WIDE.matches, Math.floor(now / 60e3), rest, d.offline, blind, d.sum, d.tl, d.actors, d.notes, d.history, d.week, d.alerts,
-    state.apps, state.decoys, state.tl && [state.tl.length, state.tl[0] && state.tl[0].id], (state.appEvents.get(shownApp(d)) || []).map((e) => [e.id, e.severity]),
+    state.apps, state.canNotify, state.decoys, state.tl && [state.tl.length, state.tl[0] && state.tl[0].id], (state.appEvents.get(shownApp(d)) || []).map((e) => [e.id, e.severity]),
     page === "home" ? stats && stats.events : stats && stats.sensors, stats && [stats.needs_access, stats.access_starting], $("page-activity").clientWidth, [...state.newIds], state.showInfo,
   ]);
   if (!force && sig === state.painted) return;
@@ -1246,6 +1265,7 @@ function paint(force) {
   // (Except Full Disk Access: that needs the steps, first of all on a new Mac.)
   const saidByHome = page === "home" && !attention.length && !(health.stats && (health.stats.needs_access || health.stats.access_starting));
   renderBlind(saidByHome ? [] : blind);
+  renderNoNotify();
   renderNavCount(attention.length);
   if (page === "home") renderHome(d);
   if (page === "alerts") renderAlerts(d);

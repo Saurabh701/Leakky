@@ -17,12 +17,15 @@ struct Note: Equatable {
         alert = a.count == 6 ? Int(a[5]) : nil
     }
 
-    /// Post it, say so, and quit. The monitor waits for "posted"; without it
-    /// (no permission, no answer from macOS) it shows the alert another way.
+    /// Post it, say so, and quit. The monitor waits for "posted", and logs the
+    /// reason if macOS doesn't allow it. The open app warns about that itself.
     func postAndQuit() -> Never {
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { s in
-            guard s.authorizationStatus == .authorized else { exit(1) }
+            guard s.authorizationStatus == .authorized else {
+                print(s.authorizationStatus == .denied ? "denied" : "not asked")
+                exit(1)
+            }
             let c = UNMutableNotificationContent()
             (c.title, c.subtitle, c.body, c.sound) = (title, subtitle, text, .default)
             if let alert { c.userInfo = ["alert": alert] }
@@ -41,7 +44,28 @@ struct Note: Equatable {
 extension AppDelegate: UNUserNotificationCenterDelegate {
     /// macOS asks the first time only.
     func askToNotify() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] _, _ in
+            self?.updateCanNotify()
+        }
+    }
+
+    /// Remember whether macOS lets Leakky notify; the page warns if not.
+    func updateCanNotify() {
+        UNUserNotificationCenter.current().getNotificationSettings { s in
+            let can = s.authorizationStatus == .authorized
+            DispatchQueue.main.async { self.canNotify = can }
+        }
+    }
+
+    /// macOS only asks once. After a no, its settings are the only way.
+    func allowNotifications() {
+        UNUserNotificationCenter.current().getNotificationSettings { s in
+            DispatchQueue.main.async {
+                if s.authorizationStatus == .notDetermined { return self.askToNotify() }
+                let id = Bundle.main.bundleIdentifier ?? ""
+                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)")!)
+            }
+        }
     }
 
     /// Clicked. macOS starts the app first if it isn't open.

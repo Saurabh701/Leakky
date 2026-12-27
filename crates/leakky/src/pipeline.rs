@@ -173,7 +173,9 @@ mod tests {
         let h = pl.handle(open(1, "/opt/backup/bin/backup")).unwrap();
         assert_eq!(h.findings.len(), 1, "one event, one alert");
         let (f, rec) = &h.findings[0];
-        let note = notifier.on_finding(f, rec, &titles, 1, true).unwrap();
+        let note = notifier
+            .on_finding(f, rec, Some(path), &titles, 1, true)
+            .unwrap();
         assert_eq!(note.subtitle, "A program opened one of your decoys");
         for text in [&note.title, &note.subtitle, &note.body, &f.detail] {
             assert!(
@@ -197,7 +199,9 @@ mod tests {
         let h = pl.handle(open(3, "/opt/backup/bin/backup")).unwrap();
         let (f, rec) = &h.findings[0];
         assert!(rec.muted);
-        assert!(notifier.on_finding(f, rec, &titles, 3, true).is_none());
+        assert!(notifier
+            .on_finding(f, rec, Some(path), &titles, 3, true)
+            .is_none());
         // muted for that program only
         let h = pl.handle(open(4, "/opt/other/bin/other")).unwrap();
         assert!(h.findings[0].1.new_alert && !h.findings[0].1.muted);

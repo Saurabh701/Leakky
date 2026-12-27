@@ -7,6 +7,10 @@ const DECOY_KINDS = {
   ssh_key: { icon: "key", name: "Fake SSH key" },
   cloud_login: { icon: "globe", name: "Fake cloud login" },
   passwords: { icon: "file", name: "Fake password list" },
+  api_keys: { icon: "command", name: "Fake API keys" },
+  bank_details: { icon: "file", name: "Fake bank details" },
+  recovery_codes: { icon: "again", name: "Fake recovery codes" },
+  wallet_backup: { icon: "lock", name: "Fake crypto wallet backup" },
 };
 
 /** Ask for the list, or change it. What the page then shows is in
@@ -86,13 +90,27 @@ function renderDecoys() {
   $("decoy-list").replaceChildren(...body);
 }
 
+/** Called by the app with the folder chosen in its own dialog. */
+function appFolder(path) {
+  $("decoy-where").value = "other";
+  $("decoy-folder").value = tilde(path);
+  showOther();
+}
+
+const showOther = () => ($("decoy-other").hidden = $("decoy-where").value !== "other");
+
 function wireDecoys() {
+  $("decoy-where").addEventListener("change", showOther);
+  if (APP) $("decoy-folder").after(appButton("Choose…", "choose-folder"));
   $("decoy-add").addEventListener("submit", async (e) => {
     e.preventDefault();
     const go = $("decoy-go");
     if (go.disabled) return;
+    const where = $("decoy-where").value;
+    const folder = (where === "other" ? $("decoy-folder").value.trim() : where) || null;
+    if (where === "other" && !folder) return $("decoy-folder").focus();
     go.disabled = true;
-    const r = await changeDecoys({ do: "add", kind: $("decoy-kind").value, name: $("decoy-name").value.trim() || null }, "Planted. Leakky starts watching it within 10 seconds.");
+    const r = await changeDecoys({ do: "add", kind: $("decoy-kind").value, folder, name: $("decoy-name").value.trim() || null }, "Planted. Leakky starts watching it within 10 seconds.");
     if (r) $("decoy-name").value = "";
     go.disabled = false;
   });

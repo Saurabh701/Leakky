@@ -364,12 +364,14 @@ Notifications (`notify.rs`, `macos/app/Notify.swift`): a root process can't post
 Notification Centre, so the daemon has the console user's session (`launchctl asuser` + `sudo -u`)
 open an invisible second copy of Leakky.app, which posts one with `UNUserNotificationCenter` and
 quits. A click opens Leakky at that alert.
-- The app answers "posted"; without that answer within 10 s (app missing, too old, crashed, or not
-  allowed to notify) `osascript` shows it. macOS credits those to Script Editor, so a click opens
-  that instead.
+- The app answers "posted", or why not. If macOS doesn't allow it, nothing pops up: the reason is
+  logged and the app's window says so, with a button to allow it. Only where there is no Leakky.app
+  owned by root does `osascript` show the notification; macOS credits that to Script Editor, so a
+  click there can't open the alert.
 - The app is started through `open`: a direct child would share the daemon's Full Disk Access. It
   must belong to root, so a stand-in in `/Applications` can't swallow alerts.
-- Default: new **critical** alerts only (`--notify critical|high|off`). Only `new_alert` and
+- Default: new **critical** alerts only (`--notify critical|high|off`). Only `new_alert`, or
+  another decoy opened by the same program, and
   never muted ones; at most 3 per 10 minutes, the rest summed up as "N more"; with nobody at
   the screen they're held and summed up at the next login.
 - All text travels as data (`argv` for the app, stdin for `osascript`), never as script source (names are attacker-

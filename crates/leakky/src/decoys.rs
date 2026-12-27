@@ -34,12 +34,9 @@ const MAX_DECOYS: usize = 50;
 /// Largest list or order that is read. Real ones are a few KB per decoy.
 const MAX_INPUT: u64 = 1 << 20;
 
-/// Folders in a home folder where a decoy may go. Never a project (it could
-/// be committed) or anything iCloud syncs (it would appear on other devices).
-const FOLDERS: &[&str] = &[".ssh", ".aws"];
-
-/// Beginnings and endings of names that tools look for in those folders. A
-/// decoy with one could break the tool, and the tool would set it off.
+/// Beginnings and endings of names that tools look for in hidden folders such
+/// as `.ssh`. A decoy with one could break the tool, and the tool would set it
+/// off.
 const TOOL_PREFIXES: &[&str] = &[
     "id_",
     "id-",
@@ -71,6 +68,14 @@ pub enum Kind {
     CloudLogin,
     /// A text file of passwords
     Passwords,
+    /// A project's file of service keys
+    ApiKeys,
+    /// Notes about an online bank account
+    BankDetails,
+    /// Codes for getting back in to an account
+    RecoveryCodes,
+    /// The secret words of a crypto wallet
+    WalletBackup,
 }
 
 impl Kind {
@@ -79,13 +84,24 @@ impl Kind {
             Kind::SshKey => "SSH key",
             Kind::CloudLogin => "cloud login",
             Kind::Passwords => "password list",
+            Kind::ApiKeys => "file of API keys",
+            Kind::BankDetails => "note of bank details",
+            Kind::RecoveryCodes => "list of recovery codes",
+            Kind::WalletBackup => "crypto wallet backup",
         }
     }
 
+    /// Where Leakky puts one if the user doesn't choose: the first of these,
+    /// in the home folder ("" is the home folder itself), that will do.
     fn folders(self) -> &'static [&'static str] {
         match self {
-            Kind::SshKey | Kind::Passwords => FOLDERS,
-            Kind::CloudLogin => &[".aws", ".ssh"],
+            Kind::SshKey => &[".ssh", ".aws", "Documents", "Downloads", ""],
+            Kind::CloudLogin => &[".aws", ".ssh", "Documents", "Downloads", ""],
+            Kind::Passwords
+            | Kind::ApiKeys
+            | Kind::BankDetails
+            | Kind::RecoveryCodes
+            | Kind::WalletBackup => &["Documents", "Desktop", "Downloads", ""],
         }
     }
 }
@@ -184,13 +200,48 @@ enum Order {
         folder: String,
         name: String,
         contents: String,
-        /// File date, in seconds: a brand-new key among old ones stands out.
-        date: u64,
+        dates: Dates,
     },
     Remove {
         path: PathBuf,
         contents: String,
     },
+}
+
+/// A file's dates, in nanoseconds since 1970. A brand-new key among old ones
+/// stands out, and so do dates that are all the same or on a whole second,
+/// which real files hardly ever have. macOS also notes when a file last
+/// changed in any way; no program can set that one.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Dates {
+    created: u64,
+    modified: u64,
+    opened: u64,
+}
+
+impl Dates {
+    /// Edited 1 to 13 months ago, made up to 2 months before, read since.
+    fn random(r: &mut Random) -> Result<Self> {
+        const S: usize = 1_000_000_000;
+        const DAY: usize = 86_400 * S;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+        let age = 30 * DAY + r.below(365 * DAY)?;
+        let modified = now.saturating_sub(age as u64);
+        Ok(Self {
+            created: modified.saturating_sub((40 * S + r.below(60 * DAY)?) as u64),
+            modified,
+            opened: modified + (S + r.below(age - DAY)?) as u64,
+        })
+    }
+
+    fn times(self) -> std::fs::FileTimes {
+        let at = |ns| UNIX_EPOCH + Duration::from_nanos(ns);
+        std::fs::FileTimes::new()
+            .set_created(at(self.created))
+            .set_modified(at(self.modified))
+            .set_accessed(at(self.opened))
+    }
 }
 
 /// The helper's answer, as its exit code.
@@ -200,7 +251,7 @@ enum Answer {
     Failed = 1,
     /// The folder doesn't exist.
     NoFolder = 10,
-    /// The folder is a link, someone else's, synced, or in a project.
+    /// The folder is a link, someone else's, or the system's.
     BadFolder = 11,
     /// Something already has that name.
     Taken = 12,
@@ -208,6 +259,10 @@ enum Answer {
     Gone = 13,
     /// The file there isn't the decoy as it was planted.
     Changed = 14,
+    /// The folder is copied to the cloud, so to other devices.
+    Synced = 15,
+    /// The folder is in a git project, so the file could be published.
+    Project = 16,
 }
 
 impl Answer {
@@ -219,6 +274,8 @@ impl Answer {
             Self::Taken,
             Self::Gone,
             Self::Changed,
+            Self::Synced,
+            Self::Project,
         ]
         .into_iter()
         .find(|a| Some(*a as i32) == c)
@@ -254,38 +311,80 @@ fn carry_out(o: &Order) -> Answer {
             folder,
             name,
             contents,
-            date,
-        } => plant(home, folder, name, contents, *date),
+            dates,
+        } => plant(home, folder, name, contents, *dates),
         Order::Remove { path, contents } => remove_unchanged(path, contents),
     }
 }
 
-/// Is `home/folder` a real folder of this user's, outside any project or
-/// synced folder?
+fn folder_path(home: &Path, folder: &str) -> PathBuf {
+    match folder {
+        "" => home.to_owned(), // no "/" at the end
+        f => home.join(f),
+    }
+}
+
+/// A folder of this user's, with no link anywhere on the way to it: events
+/// name files by the full path without links.
+fn own_real_folder(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == lk_sensors::euid())
+        && std::fs::canonicalize(dir).is_ok_and(|p| p == dir)
+}
+
+/// Is this folder itself one that's copied to the cloud? macOS marks those,
+/// and marks them again as "detached" once that's switched off.
+fn marked_synced(xattrs: &[String]) -> bool {
+    let has = |s: &str| xattrs.iter().any(|x| x.starts_with(s));
+    (has("com.apple.file-provider-domain-id") || has("com.apple.icloud.desktop"))
+        && !has("com.apple.fileprovider.detached")
+        || has("com.dropbox.")
+}
+
+/// May a decoy go in `folder` (inside `home`; "" is `home` itself)? Not in a
+/// project, where it could be committed, nor where it's copied elsewhere.
 fn check_folder(home: &Path, folder: &str) -> Answer {
-    if !FOLDERS.contains(&folder) {
+    let plain = folder.len() <= 512
+        && !folder.chars().any(char::is_control)
+        && (folder.is_empty() || folder.split('/').all(|p| !matches!(p, "" | "." | "..")));
+    let top = folder.split('/').next().unwrap_or("").to_lowercase();
+    // Apps' own data: they'd trip over a stray file.
+    if !plain || top == "library" || top == ".trash" {
         return Answer::BadFolder;
     }
-    let dir = home.join(folder);
-    let Ok(md) = std::fs::symlink_metadata(&dir) else {
+    let dir = folder_path(home, folder);
+    if std::fs::symlink_metadata(&dir).is_err() {
         return Answer::NoFolder;
-    };
-    // The full path without links must be this very path: events name it so.
-    let real = std::fs::canonicalize(&dir).is_ok_and(|p| p == dir);
-    let synced = ["/Library/Mobile Documents/", "/Library/CloudStorage/"]
-        .iter()
-        .any(|s| dir.to_string_lossy().contains(s));
-    let project = dir
-        .ancestors()
-        .any(|d| std::fs::symlink_metadata(d.join(".git")).is_ok());
-    if !md.is_dir() || !real || md.uid() != lk_sensors::euid() || synced || project {
+    }
+    if !own_real_folder(&dir) {
         return Answer::BadFolder;
+    }
+    let cloud = |d: &Path| {
+        let name = d.file_name().unwrap_or_default().to_string_lossy();
+        [
+            "Dropbox",
+            "OneDrive",
+            "Google Drive",
+            "Mobile Documents",
+            "CloudStorage",
+        ]
+        .iter()
+        .any(|c| name.starts_with(c))
+            || marked_synced(&secure::xattr_names(d))
+    };
+    if dir.ancestors().any(cloud) {
+        return Answer::Synced;
+    }
+    if dir
+        .ancestors()
+        .any(|d| std::fs::symlink_metadata(d.join(".git")).is_ok())
+    {
+        return Answer::Project;
     }
     Answer::Done
 }
 
-fn plant(home: &Path, folder: &str, name: &str, contents: &str, date: u64) -> Answer {
-    if check_name(name).is_err() {
+fn plant(home: &Path, folder: &str, name: &str, contents: &str, dates: Dates) -> Answer {
+    if check_name(name, folder).is_err() {
         return Answer::Failed;
     }
     match check_folder(home, folder) {
@@ -299,14 +398,9 @@ fn plant(home: &Path, folder: &str, name: &str, contents: &str, date: u64) -> An
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Answer::Taken,
         Err(_) => return Answer::Failed,
     };
-    let date = UNIX_EPOCH + Duration::from_secs(date);
-    let times = std::fs::FileTimes::new()
-        .set_created(date)
-        .set_modified(date)
-        .set_accessed(date);
     let written = f
         .write_all(contents.as_bytes())
-        .and_then(|()| f.set_times(times));
+        .and_then(|()| f.set_times(dates.times()));
     if written.is_err() {
         let _ = std::fs::remove_file(&path);
         return Answer::Failed;
@@ -316,17 +410,13 @@ fn plant(home: &Path, folder: &str, name: &str, contents: &str, date: u64) -> An
 
 /// Delete `path` only if it's still exactly the file that was planted.
 fn remove_unchanged(path: &Path, contents: &str) -> Answer {
-    let parts = path.parent().and_then(|dir| {
-        let folder = dir.file_name()?.to_str()?;
-        Some((dir.parent()?, folder))
-    });
-    let Some((home, folder)) = parts else {
+    let Some(dir) = path.parent() else {
         return Answer::Failed;
     };
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Answer::Gone,
         Err(_) => return Answer::Failed,
-        Ok(_) if check_folder(home, folder) == Answer::Done => {}
+        Ok(_) if own_real_folder(dir) => {}
         // The folder was replaced: whatever is there now isn't ours.
         Ok(_) => return Answer::Changed,
     }
@@ -359,15 +449,22 @@ fn remove_unchanged(path: &Path, contents: &str) -> Answer {
 // Names and contents
 // ---------------------------------------------------------------------------
 
-fn check_name(name: &str) -> Result<()> {
-    let ok = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-    if name.is_empty() || name.len() > 64 || !name.chars().all(ok) {
-        bail!("use 1 to 64 letters, digits, dots, dashes and underscores for the name");
+/// Is `name` fine for a decoy in `folder`?
+fn check_name(name: &str, folder: &str) -> Result<()> {
+    let ok = |c: char| c.is_ascii_alphanumeric() || "._- ".contains(c);
+    if name.is_empty() || name.len() > 64 || !name.chars().all(ok) || name.trim() != name {
+        bail!(
+            "use 1 to 64 plain letters, digits, spaces, dots, dashes and underscores for the name"
+        );
     }
     if name.starts_with(['.', '-']) {
         bail!("the name can't start with a dot or a dash");
     }
     let n = name.to_ascii_lowercase();
+    let hidden = folder.split('/').any(|p| p.starts_with('.'));
+    if !hidden {
+        return Ok(());
+    }
     if TOOL_PREFIXES.iter().any(|p| n.starts_with(p))
         || TOOL_SUFFIXES.iter().any(|s| n.ends_with(s))
         || TOOL_NAMES.contains(&n.as_str())
@@ -437,6 +534,48 @@ fn random_name(kind: Kind, r: &mut Random) -> Result<String> {
         Kind::SshKey => (SERVER, &["", ".pem", ".key", "_key", "_rsa", "_ed25519"]),
         Kind::CloudLogin => (CLOUD, &["", ".csv", ".txt", ".ini", ".bak"]),
         Kind::Passwords => (LIST, &[".txt", ".txt", ".md", ".csv", ""]),
+        Kind::ApiKeys => (
+            &[
+                "api-keys", "tokens", "keys", "env", "secrets", "app", "backend", "server",
+            ],
+            &[".env", ".env", ".txt"],
+        ),
+        Kind::BankDetails => (
+            &[
+                "bank",
+                "banking",
+                "bank-login",
+                "savings",
+                "cards",
+                "accounts",
+                "money",
+            ],
+            &[".txt", ".txt", ".md"],
+        ),
+        Kind::RecoveryCodes => (
+            &[
+                "recovery-codes",
+                "backup-codes",
+                "2fa",
+                "codes",
+                "recovery",
+                "login-codes",
+            ],
+            &[".txt", ".txt", ".md"],
+        ),
+        Kind::WalletBackup => (
+            &[
+                "wallet",
+                "seed",
+                "seed-phrase",
+                "ledger",
+                "btc",
+                "eth",
+                "crypto",
+                "coins",
+            ],
+            &[".txt", ".txt", ".md", ".bak"],
+        ),
     };
     loop {
         let sep = r.pick(&["-", "_", ""])?;
@@ -452,7 +591,7 @@ fn random_name(kind: Kind, r: &mut Random) -> Result<String> {
         }
         n += r.pick(endings)?;
         // Short, bare names ("db") are the ones other tools may use.
-        if n.len() >= 6 && check_name(&n).is_ok() {
+        if n.len() >= 6 && check_name(&n, ".ssh").is_ok() {
             return Ok(n);
         }
     }
@@ -498,6 +637,54 @@ fn random_contents(kind: Kind, r: &mut Random) -> Result<String> {
                 );
             }
             out
+        }
+        Kind::ApiKeys => {
+            const ALNUM: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+            format!(
+                "OPENAI_API_KEY=sk-proj-{}\nSTRIPE_SECRET_KEY={}_live_{}\nDB_USER={}\nDB_PASSWORD={}\n",
+                r.text(ALNUM, 48)?,
+                "sk",
+                r.text(ALNUM, 24)?,
+                r.pick(&["admin", "app", "prod", "root"])?,
+                r.text(LETTERS, 18)?,
+            )
+        }
+        Kind::BankDetails => format!(
+            "online banking\nuser: {}\npassword: {}{}\nphone pin: {}\ncard pin: {}\n",
+            r.text("0123456789", 9)?,
+            r.text(LETTERS, 11)?,
+            r.pick(&["!", "#", "$", ""])?,
+            r.text("0123456789", 6)?,
+            r.text("0123456789", 4)?,
+        ),
+        Kind::RecoveryCodes => {
+            let mut out = format!(
+                "{} recovery codes\n\n",
+                r.pick(&["google", "github", "email", "apple", "paypal"])?
+            );
+            for _ in 0..8 + r.below(3)? {
+                const C: &str = "abcdefghjkmnpqrstuvwxyz23456789";
+                out += &format!("{}-{}\n", r.text(C, 5)?, r.text(C, 5)?);
+            }
+            out
+        }
+        Kind::WalletBackup => {
+            // From the list real wallets use, so it looks like one.
+            const WORDS: &[&str] = &[
+                "abandon", "anchor", "apple", "basket", "breeze", "bridge", "cabin", "candy",
+                "carbon", "castle", "cherry", "circle", "clever", "cloud", "copper", "cradle",
+                "dolphin", "dragon", "eagle", "elder", "ember", "fabric", "falcon", "fossil",
+                "galaxy", "garden", "ginger", "glory", "hammer", "harbor", "hollow", "island",
+                "jacket", "jungle", "kitten", "ladder", "lemon", "magnet", "maple", "meadow",
+                "mirror", "nature", "noble", "ocean", "olive", "orbit", "paddle", "pepper",
+                "planet", "pumpkin", "quantum", "rabbit", "ribbon", "river", "saddle", "salmon",
+                "silver", "spider", "tiger", "timber", "tunnel", "velvet", "violin", "window",
+            ];
+            let mut words = vec![];
+            for _ in 0..[12, 24][r.below(2)?] {
+                words.push(r.pick(WORDS)?);
+            }
+            format!("{}\n", words.join(" "))
         }
     })
 }
@@ -581,6 +768,22 @@ fn account(uid: u32) -> Result<(u32, PathBuf)> {
     }
 }
 
+/// `folder` as the user gave it (`~/x`, `x` or the whole path) → its path
+/// inside `home`; "" for the home folder itself.
+fn inside_home(home: &Path, folder: &str) -> Result<String> {
+    let f = folder.trim().trim_end_matches('/');
+    let f = match f.strip_prefix('~') {
+        Some(rest) => rest.trim_start_matches('/'),
+        None if folder.trim().starts_with('/') => Path::new(f)
+            .strip_prefix(home)
+            .ok()
+            .and_then(Path::to_str)
+            .context("choose a folder inside your home folder")?,
+        None => f,
+    };
+    Ok(if f == "." { "" } else { f }.to_owned())
+}
+
 /// Who ran `sudo`, else who is at the screen.
 fn owner() -> Result<Owner> {
     let uid = std::env::var("SUDO_UID")
@@ -648,9 +851,17 @@ impl Commands<'_> {
         Ok(f)
     }
 
-    fn add(&self, who: &Owner, kind: Kind, given: Option<&str>) -> Result<String> {
+    /// `folder`: inside the home folder; None lets Leakky pick.
+    fn add(
+        &self,
+        who: &Owner,
+        kind: Kind,
+        folder: Option<&str>,
+        given: Option<&str>,
+    ) -> Result<String> {
+        let chosen = folder.map(|f| inside_home(&who.home, f)).transpose()?;
         if let Some(n) = given {
-            check_name(n)?;
+            check_name(n, chosen.as_deref().unwrap_or(""))?;
         }
         let _lock = self.lock()?;
         let mut list = List::load(self.dir)?;
@@ -659,11 +870,21 @@ impl Commands<'_> {
         }
         let mut r = Random::new()?;
         let contents = random_contents(kind, &mut r)?;
-        let days = 30 + r.below(371)?;
-        let secs = days as u64 * 86_400 + r.below(86_400)? as u64;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        let mut refused = None;
-        'folder: for folder in kind.folders() {
+        let dates = Dates::random(&mut r)?;
+        let candidates = match &chosen {
+            Some(f) => vec![f.as_str()],
+            None => kind.folders().to_vec(),
+        };
+        let mut why = None;
+        'folder: for folder in candidates {
+            if let Some(Err(e)) = given.map(|n| check_name(n, folder)) {
+                why = Some(e.to_string());
+                continue;
+            }
+            let shown = match folder {
+                "" => "your home folder".to_owned(),
+                f => format!("~/{f}"),
+            };
             for _ in 0..10 {
                 let name = match given {
                     Some(n) => n.to_owned(),
@@ -673,26 +894,32 @@ impl Commands<'_> {
                     who.uid,
                     &Order::Plant {
                         home: who.home.clone(),
-                        folder: (*folder).to_owned(),
+                        folder: folder.to_owned(),
                         name: name.clone(),
                         contents: contents.clone(),
-                        date: now.saturating_sub(secs),
+                        dates,
                     },
                 )?;
                 match answer {
                     Answer::Done => {}
-                    Answer::NoFolder => continue 'folder,
-                    Answer::BadFolder => {
-                        refused = Some(*folder);
+                    Answer::Taken if given.is_none() => continue,
+                    no => {
+                        let e = match no {
+                            Answer::Taken => format!("something with that name is already in {shown}"),
+                            Answer::NoFolder => format!("there's no folder {shown}"),
+                            Answer::Synced => format!("{shown} is copied to the cloud, so the decoy would also appear on your other devices, where Leakky can't watch it. Choose another folder, such as Downloads"),
+                            Answer::Project => format!("{shown} is in a git project, so the decoy could be published with it. Choose another folder"),
+                            Answer::BadFolder => format!("{shown} is a link, or belongs to macOS or someone else. If you typed it, check the spelling, capitals too"),
+                            _ => format!("couldn't create a file in {shown}"),
+                        };
+                        // The one that says most: not a missing folder.
+                        if why.is_none() || no != Answer::NoFolder {
+                            why = Some(e);
+                        }
                         continue 'folder;
                     }
-                    Answer::Taken if given.is_some() => bail!(
-                        "something with that name is already in ~/{folder}: nothing was changed"
-                    ),
-                    Answer::Taken => continue,
-                    _ => bail!("couldn't create the file in ~/{folder}"),
                 }
-                let path = who.home.join(folder).join(&name);
+                let path = folder_path(&who.home, folder).join(&name);
                 let d = Decoy {
                     path: path.to_string_lossy().into_owned(),
                     kind,
@@ -709,16 +936,12 @@ impl Commands<'_> {
                 }
                 return Ok(shown);
             }
-            bail!("couldn't find a free name in ~/{folder}");
+            why = Some(format!("couldn't find a free name in {shown}"));
         }
-        match refused {
-            Some(f) => bail!(
-                "~/{f} is a link, synced, or part of a git project, so a decoy there could end up somewhere else. Nothing was created"
-            ),
-            None => bail!(
-                "decoys go in ~/.ssh or ~/.aws, and you have neither. Nothing was created"
-            ),
-        }
+        bail!(
+            "{}. Nothing was created",
+            why.as_deref().unwrap_or("no folder will do")
+        );
     }
 
     /// Remove the decoys with these numbers (as `list` shows them), or all.
@@ -765,9 +988,16 @@ fn day(ms: i64) -> String {
 }
 
 pub enum Request {
-    Add { kind: Kind, choose_name: bool },
+    Add {
+        kind: Kind,
+        folder: Option<String>,
+        choose_name: bool,
+    },
     List,
-    Remove { numbers: Vec<usize>, all: bool },
+    Remove {
+        numbers: Vec<usize>,
+        all: bool,
+    },
 }
 
 /// `sudo leakky decoys add | list | remove`.
@@ -790,7 +1020,11 @@ pub fn run(db: &Path, req: Request) -> Result<bool> {
         ask: &ask_helper,
     };
     match req {
-        Request::Add { kind, choose_name } => {
+        Request::Add {
+            kind,
+            folder,
+            choose_name,
+        } => {
             let mut name = None;
             if choose_name {
                 // Asked for here: an argument would stay in the shell's
@@ -800,7 +1034,7 @@ pub fn run(db: &Path, req: Request) -> Result<bool> {
                 std::io::stdin().read_line(&mut line)?;
                 name = Some(line.trim().to_owned());
             }
-            let path = c.add(&owner()?, kind, name.as_deref())?;
+            let path = c.add(&owner()?, kind, folder.as_deref(), name.as_deref())?;
             println!("Planted a fake {}:\n\n  {path}\n", kind.words());
             println!("Nothing in it works. If Leakky is running, it starts watching the file within 10 seconds");
             println!("and alerts you when a program opens it. Remember which file it is: only you and Leakky know.");
@@ -847,6 +1081,8 @@ pub enum Ask {
     List,
     Add {
         kind: Kind,
+        /// In the home folder. None: pick one.
+        folder: Option<String>,
         /// None: make one up.
         name: Option<String>,
     },
@@ -871,16 +1107,30 @@ pub fn answer(dir: &Path, ask: &Ask) -> Result<serde_json::Value> {
         dir,
         ask: &ask_helper,
     };
-    c.answer(ask, &owner)
+    c.answer(ask, &|uid| match uid {
+        None => owner(),
+        Some(uid) => Ok(Owner {
+            uid,
+            home: account(uid)?.1,
+        }),
+    })
 }
 
 impl Commands<'_> {
-    fn answer(&self, ask: &Ask, owner: &dyn Fn() -> Result<Owner>) -> Result<serde_json::Value> {
+    /// `owner`: of that account, or of whoever is asking.
+    fn answer(
+        &self,
+        ask: &Ask,
+        owner: &dyn Fn(Option<u32>) -> Result<Owner>,
+    ) -> Result<serde_json::Value> {
         let mut left = false;
         let mut added = None;
         match ask {
             Ask::List => {}
-            Ask::Add { kind, name } => added = Some(self.add(&owner()?, *kind, name.as_deref())?),
+            Ask::Add { kind, folder, name } => {
+                let who = owner(None)?;
+                added = Some(self.add(&who, *kind, folder.as_deref(), name.as_deref())?);
+            }
             Ask::Remove { path } => left = self.remove_path(path)?,
             Ask::Replace { path } => {
                 let list = List::load(self.dir)?;
@@ -889,12 +1139,9 @@ impl Commands<'_> {
                 };
                 // For whoever the old one was for, and before it goes, so
                 // that a failure never leaves the user with none.
-                let home = Path::new(path).ancestors().nth(2).context("odd path")?;
-                let who = Owner {
-                    uid: old.uid,
-                    home: home.to_owned(),
-                };
-                added = Some(self.add(&who, old.kind, None)?);
+                let who = owner(Some(old.uid))?;
+                let dir = Path::new(path).parent().and_then(Path::to_str);
+                added = Some(self.add(&who, old.kind, dir, None)?);
                 left = self.remove_path(path)?;
             }
         }
@@ -949,6 +1196,12 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
+    const DATES: Dates = Dates {
+        created: 1,
+        modified: 2,
+        opened: 3,
+    };
+
     /// A throwaway home folder with `~/.ssh`, and a Leakky data folder.
     struct Mac {
         root: PathBuf,
@@ -981,7 +1234,7 @@ mod tests {
             }
         }
         fn add(&self, kind: Kind, name: Option<&str>) -> Result<String> {
-            self.commands().add(&self.owner(), kind, name)
+            self.commands().add(&self.owner(), kind, Some(".ssh"), name)
         }
         fn ssh(&self, name: &str) -> PathBuf {
             self.home.join(".ssh").join(name)
@@ -1009,7 +1262,17 @@ mod tests {
             .duration_since(md.modified().unwrap())
             .unwrap();
         assert!(age > Duration::from_secs(29 * 86_400), "{age:?}");
-        assert!(md.created().unwrap() <= md.modified().unwrap());
+        assert!(age < Duration::from_secs(396 * 86_400), "{age:?}");
+        // dates like a real file's: none the same, none on a whole second
+        let (made, edited, read) = (
+            md.created().unwrap(),
+            md.modified().unwrap(),
+            md.accessed().unwrap(),
+        );
+        assert!(made < edited && edited < read && read < SystemTime::now());
+        for t in [made, edited] {
+            assert_ne!(t.duration_since(UNIX_EPOCH).unwrap().subsec_micros(), 0);
+        }
         assert_eq!(m.listed(), [p.as_str()]);
         let list = std::fs::symlink_metadata(m.data.join(LIST)).unwrap();
         assert_eq!(list.permissions().mode() & 0o777, 0o600);
@@ -1030,7 +1293,7 @@ mod tests {
     fn the_page_can_add_replace_and_remove() {
         let m = Mac::new("page");
         let c = m.commands();
-        let ask = |a: Ask| c.answer(&a, &|| Ok(m.owner()));
+        let ask = |a: Ask| c.answer(&a, &|_| Ok(m.owner()));
         let shown = |v: &serde_json::Value| -> Vec<String> {
             let d = v["decoys"].as_array().unwrap();
             d.iter()
@@ -1040,6 +1303,7 @@ mod tests {
         assert!(shown(&ask(Ask::List).unwrap()).is_empty());
         let v = ask(Ask::Add {
             kind: Kind::Passwords,
+            folder: Some("~/.ssh/".into()),
             name: Some("old-notes.txt".into()),
         })
         .unwrap();
@@ -1050,6 +1314,7 @@ mod tests {
         assert!(!v.to_string().contains("contents"), "never sent to a page");
         let bad = Ask::Add {
             kind: Kind::SshKey,
+            folder: None,
             name: Some("../x".into()),
         };
         assert!(ask(bad).is_err());
@@ -1116,7 +1381,7 @@ mod tests {
         let ssh = m.home.join(".ssh");
         std::fs::remove_dir(&ssh).unwrap();
         let why = |m: &Mac| m.add(Kind::SshKey, None).unwrap_err().to_string();
-        assert!(why(&m).contains("you have neither"));
+        assert!(why(&m).contains("no folder ~/.ssh"));
         assert!(!ssh.exists());
         // a link to another folder, as dotfile managers make
         std::fs::create_dir(m.root.join("elsewhere")).unwrap();
@@ -1139,13 +1404,96 @@ mod tests {
         // synced by iCloud
         let cloud = m.root.join("Library/Mobile Documents/x");
         std::fs::create_dir_all(cloud.join(".ssh")).unwrap();
-        assert_eq!(check_folder(&cloud, ".ssh"), Answer::BadFolder);
-        // folders that aren't on the short list, or climb out of the home folder
-        for f in ["Documents", "", ".", "..", "../data", "/tmp", ".ssh/.."] {
+        assert_eq!(check_folder(&cloud, ".ssh"), Answer::Synced);
+        // the system's, or outside the home folder
+        std::fs::create_dir_all(m.home.join("Library/x")).unwrap();
+        for f in [
+            ".",
+            "..",
+            "../data",
+            "/tmp",
+            ".ssh/..",
+            ".ssh/",
+            "a//b",
+            "Library",
+            "library/x",
+        ] {
             assert_eq!(check_folder(&m.home, f), Answer::BadFolder, "{f:?}");
         }
+        assert_eq!(check_folder(&m.home, "Documents"), Answer::NoFolder);
         assert!(m.listed().is_empty());
         m.add(Kind::SshKey, None).unwrap();
+    }
+
+    #[test]
+    fn a_decoy_can_go_anywhere_in_the_home_folder() {
+        let m = Mac::new("anywhere");
+        for f in ["Documents/My taxes", "Downloads", "Code/app/src"] {
+            std::fs::create_dir_all(m.home.join(f)).unwrap();
+        }
+        std::fs::create_dir(m.home.join("Code/app/.git")).unwrap();
+        let add = |kind, f: Option<&str>, n: Option<&str>| {
+            let c = m.commands();
+            c.add(&m.owner(), kind, f, n).map(PathBuf::from)
+        };
+        let whole = m.home.join("Documents/My taxes");
+        for (given, dir) in [
+            ("Documents/My taxes", &whole),
+            ("~/Documents/My taxes/", &whole),
+            (whole.to_str().unwrap(), &whole),
+            ("~", &m.home),
+        ] {
+            let p = add(Kind::BankDetails, Some(given), None).unwrap();
+            assert_eq!(p.parent(), Some(dir.as_path()), "{given}");
+            assert!(p.exists());
+        }
+        // left to Leakky: Documents for papers, .ssh for keys
+        let p = add(Kind::WalletBackup, None, None).unwrap();
+        assert_eq!(p.parent(), Some(m.home.join("Documents").as_path()));
+        let p = add(Kind::SshKey, None, None).unwrap();
+        assert_eq!(p.parent(), Some(m.home.join(".ssh").as_path()));
+        // a name a tool looks for in .ssh goes to the next folder instead
+        let p = add(Kind::SshKey, None, Some("id_old")).unwrap();
+        assert_eq!(p, m.home.join("Documents/id_old"));
+        for (given, why) in [
+            ("Code/app/src", "git project"),
+            ("Nope", "no folder ~/Nope"),
+            ("/tmp", "inside your home folder"),
+            ("documents/my taxes", "capitals"),
+            ("~/../x", "is a link, or"),
+        ] {
+            let e = add(Kind::Passwords, Some(given), None).unwrap_err();
+            assert!(e.to_string().contains(why), "{given}: {e}");
+        }
+        let n = m.listed().len();
+        assert_eq!(m.commands().remove(None).unwrap().deleted, n);
+        assert_eq!(std::fs::read_dir(whole).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn folders_copied_to_the_cloud_are_told_apart() {
+        let set = |x: &[&str]| marked_synced(&x.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(set(&["com.apple.file-provider-domain-id"]));
+        assert!(set(&["com.dropbox.attrs"]));
+        assert!(!set(&["com.apple.macl"]) && !set(&[]));
+        // iCloud was on once: no longer copied
+        assert!(!set(&[
+            "com.apple.file-provider-domain-id",
+            "com.apple.fileprovider.detached#B"
+        ]));
+        // for real, on a folder
+        let m = Mac::new("cloud");
+        std::fs::create_dir_all(m.home.join("Documents/x")).unwrap();
+        assert_eq!(check_folder(&m.home, "Documents/x"), Answer::Done);
+        let ok = Command::new("/usr/bin/xattr")
+            .args(["-w", "com.apple.icloud.desktop", "1"])
+            .arg(m.home.join("Documents"))
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        assert_eq!(check_folder(&m.home, "Documents/x"), Answer::Synced);
+        std::fs::create_dir(m.home.join("Dropbox")).unwrap();
+        assert_eq!(check_folder(&m.home, "Dropbox"), Answer::Synced);
     }
 
     #[test]
@@ -1160,7 +1508,8 @@ mod tests {
             "/etc/x",
             ".hidden",
             "-rf",
-            "a b",
+            " a",
+            "a ",
             "a\nb",
             "a\0b",
             "a\u{202e}b",
@@ -1170,9 +1519,9 @@ mod tests {
             "a*",
             &long,
         ] {
-            assert!(check_name(n).is_err(), "{n:?}");
+            assert!(check_name(n, "Documents").is_err(), "{n:?}");
             assert_eq!(
-                plant(Path::new("/nonexistent"), ".ssh", n, "", 0),
+                plant(Path::new("/nonexistent"), ".ssh", n, "", DATES),
                 Answer::Failed,
                 "the helper checks too: {n:?}"
             );
@@ -1191,10 +1540,14 @@ mod tests {
             "rc",
             "agent.sock",
         ] {
-            assert!(check_name(n).is_err(), "{n:?}");
+            assert!(check_name(n, ".ssh").is_err(), "{n:?}");
+            assert!(
+                check_name(n, "Documents").is_ok(),
+                "no tool looks there: {n:?}"
+            );
         }
-        for n in ["old-server.pem", "nas_backup", "wifi2019.txt"] {
-            assert!(check_name(n).is_ok(), "{n:?}");
+        for n in ["old-server.pem", "nas_backup", "wifi 2019.txt"] {
+            assert!(check_name(n, ".ssh").is_ok(), "{n:?}");
         }
     }
 
@@ -1251,7 +1604,7 @@ mod tests {
         };
         assert_eq!(c.remove(None).unwrap().failed, [p.as_str()]);
         assert_eq!(m.listed(), [p]);
-        assert!(c.add(&m.owner(), Kind::SshKey, None).is_err());
+        assert!(c.add(&m.owner(), Kind::SshKey, None, None).is_err());
         assert_eq!(m.listed().len(), 1);
     }
 
@@ -1291,17 +1644,17 @@ mod tests {
     #[test]
     fn suggested_names_and_contents_are_ordinary_and_never_repeat() {
         let mut r = Random::new().unwrap();
-        for kind in [Kind::SshKey, Kind::CloudLogin, Kind::Passwords] {
+        for kind in Kind::value_variants().iter().copied() {
             let mut names = HashSet::new();
             for _ in 0..300 {
                 let n = random_name(kind, &mut r).unwrap();
-                check_name(&n).unwrap();
+                check_name(&n, ".ssh").unwrap();
                 for word in ["decoy", "fake", "honey", "trap", "leakky"] {
                     assert!(!n.contains(word), "{n}");
                 }
                 names.insert(n);
             }
-            assert!(names.len() > 100, "{kind:?}: {}", names.len());
+            assert!(names.len() > 60, "{kind:?}: {}", names.len());
             let (a, b) = (
                 random_contents(kind, &mut r).unwrap(),
                 random_contents(kind, &mut r).unwrap(),

@@ -137,7 +137,13 @@ impl Sensor for EsloggerSensor {
                     Ok(status) => format!("eslogger exited: {status}"),
                     Err(e) => format!("eslogger failed: {e:#}"),
                 };
-                tracing::warn!("{detail}; restarting in {backoff:?}");
+                // Waiting for the user to switch on Full Disk Access: notice soon.
+                let wait = if has_full_disk_access() {
+                    backoff
+                } else {
+                    backoff.min(Duration::from_secs(5))
+                };
+                tracing::warn!("{detail}; restarting in {wait:?}");
                 if tx
                     .send(crate::health_event(Source::Es, "restarting", &detail))
                     .await
@@ -145,12 +151,6 @@ impl Sensor for EsloggerSensor {
                 {
                     return Ok(());
                 }
-                // Waiting for the user to switch on Full Disk Access: notice soon.
-                let wait = if has_full_disk_access() {
-                    backoff
-                } else {
-                    backoff.min(Duration::from_secs(5))
-                };
                 tokio::time::sleep(wait).await;
                 // A run that lasted a while resets the backoff.
                 backoff = if started.elapsed() > Duration::from_secs(300) {
@@ -275,13 +275,9 @@ impl Beat {
     fn due(&mut self) -> Option<Event> {
         // The first report comes early, once there's enough to judge, so the
         // page doesn't call a working sensor broken for another 30 s.
-        let wait = if self.first && self.records >= 50 {
-            FIRST_BEAT
-        } else {
-            crate::HEARTBEAT
-        };
+        let early = self.first && self.records >= 50;
         let elapsed = self.last.elapsed();
-        if elapsed < wait {
+        if elapsed < if early { FIRST_BEAT } else { crate::HEARTBEAT } {
             return None;
         }
         let ev = beat_event(
@@ -290,6 +286,12 @@ impl Beat {
             self.missed,
             elapsed.as_secs(),
         );
+        // A few seconds are too little to call it partly blind.
+        if elapsed < crate::HEARTBEAT
+            && !matches!(&ev.kind, EventKind::SensorHealth { status, .. } if status == "ok")
+        {
+            return None;
+        }
         *self = Self {
             first: false,
             last_seq: self.last_seq,
@@ -636,6 +638,14 @@ mod tests {
         assert!(b.due().is_none(), "then every 30 s");
         b.last = ago(31);
         assert!(b.due().is_some());
+        // 3 of 50 unreadable in 6 s could be chance: wait for the full 30 s
+        let mut b = Beat::new();
+        (b.records, b.unreadable) = (50, 3);
+        b.last = ago(6);
+        assert!(b.due().is_none(), "too early for bad news");
+        b.last = ago(31);
+        let ev = b.due().expect("reported in full");
+        assert!(matches!(ev.kind, EventKind::SensorHealth { status, .. } if status == "degraded"));
     }
 
     #[test]

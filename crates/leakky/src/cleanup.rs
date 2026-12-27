@@ -86,7 +86,8 @@ const LOG_KEEP: u64 = 1 << 20;
 /// Empty the log once it passes 10 MB, keeping its last 1 MB as `<log>.1`.
 /// `out` is this process's own output: nothing happens unless that is `log`
 /// (a terminal, a pipe or another file is left alone). The file is emptied
-/// in place because launchd and the child processes have it open too.
+/// in place because launchd and the child processes have it open too. launchd
+/// opens it for appending, so their next line starts the emptied file.
 pub fn cap_log(out: std::fs::File, log: &Path) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
     use std::os::unix::fs::MetadataExt;

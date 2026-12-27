@@ -7,7 +7,10 @@ set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 # Before anything else: could another program swap what root is about to run?
-bad=$("$(dirname "$0")/unsafe-folder" / /usr /usr/local /usr/local/libexec /usr/local/libexec/leakky)
+if ! bad=$("$(dirname "$0")/unsafe-folder" / /usr /usr/local /usr/local/libexec /usr/local/libexec/leakky); then
+  echo "Not installed: couldn't check who can change Leakky's folders" >&2
+  exit 1
+fi
 if [ -n "$bad" ]; then
   echo "Not installed: programs other than root can change $bad" >&2
   uid=$(stat -f %u /dev/console)

@@ -310,8 +310,8 @@ sudo leakky decoys remove 1           # or --all; a file that changed since is l
 Leakky makes up an ordinary-looking name (`--choose-name` asks you for one) and random contents that
 work nowhere. The file can go anywhere in your home folder except `~/Library`, git projects (it could
 get published) and folders copied to the cloud (Leakky can't watch your other devices). It never
-replaces anything. macOS records when each file last changed, which no program can fake, so a careful
-thief could notice that an old-looking decoy was planted recently. The list of decoys is readable only with your password, and notifications and
+replaces anything. Its dates are the real ones, so it looks like any
+file you just made. The list of decoys is readable only with your password, and notifications and
 `sudo leakky export` leave the names out. A program running as you can still see the files, just not
 which are fake. Backup, search or antivirus programs may set one off: mark those "normal". Leakky
 doesn't count Apple's own services and apps (Spotlight, Finder, TextEdit), and can't see a file being

@@ -72,13 +72,13 @@ pub fn create_private(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Create `path` (0600) only if nothing has that name yet: a file, folder,
+/// Create `path` with permissions `mode` only if nothing has that name yet: a file, folder,
 /// pipe or link there makes this fail and stays as it is.
-pub fn create_only(path: &Path) -> io::Result<File> {
+pub fn create_only(path: &Path, mode: u32) -> io::Result<File> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(mode)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
 }

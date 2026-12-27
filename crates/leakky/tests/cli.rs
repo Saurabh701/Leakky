@@ -482,7 +482,7 @@ fn the_decoy_helper_creates_and_deletes_one_file() {
         out.status.code()
     };
     let plant = |name: &str| {
-        serde_json::json!({"do": "plant", "home": home, "folder": ".ssh", "name": name, "contents": "x", "dates": {"created": 1, "modified": 2, "opened": 3}})
+        serde_json::json!({"do": "plant", "home": home, "folder": ".ssh", "name": name, "contents": "x"})
             .to_string()
     };
     assert_eq!(ask(&plant("old-nas.pem")), Some(0));

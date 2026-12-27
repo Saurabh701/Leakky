@@ -22,11 +22,9 @@ use lk_sensors::secure;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::os::macos::fs::FileTimesExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LIST: &str = "decoys.json";
 const LOCK: &str = "decoys.lock";
@@ -200,48 +198,11 @@ enum Order {
         folder: String,
         name: String,
         contents: String,
-        dates: Dates,
     },
     Remove {
         path: PathBuf,
         contents: String,
     },
-}
-
-/// A file's dates, in nanoseconds since 1970. A brand-new key among old ones
-/// stands out, and so do dates that are all the same or on a whole second,
-/// which real files hardly ever have. macOS also notes when a file last
-/// changed in any way; no program can set that one.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Dates {
-    created: u64,
-    modified: u64,
-    opened: u64,
-}
-
-impl Dates {
-    /// Edited 1 to 13 months ago, made up to 2 months before, read since.
-    fn random(r: &mut Random) -> Result<Self> {
-        const S: usize = 1_000_000_000;
-        const DAY: usize = 86_400 * S;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
-        let age = 30 * DAY + r.below(365 * DAY)?;
-        let modified = now.saturating_sub(age as u64);
-        Ok(Self {
-            created: modified.saturating_sub((40 * S + r.below(60 * DAY)?) as u64),
-            modified,
-            opened: modified + (S + r.below(age - DAY)?) as u64,
-        })
-    }
-
-    fn times(self) -> std::fs::FileTimes {
-        let at = |ns| UNIX_EPOCH + Duration::from_nanos(ns);
-        std::fs::FileTimes::new()
-            .set_created(at(self.created))
-            .set_modified(at(self.modified))
-            .set_accessed(at(self.opened))
-    }
 }
 
 /// The helper's answer, as its exit code.
@@ -311,8 +272,7 @@ fn carry_out(o: &Order) -> Answer {
             folder,
             name,
             contents,
-            dates,
-        } => plant(home, folder, name, contents, *dates),
+        } => plant(home, folder, name, contents),
         Order::Remove { path, contents } => remove_unchanged(path, contents),
     }
 }
@@ -383,7 +343,7 @@ fn check_folder(home: &Path, folder: &str) -> Answer {
     Answer::Done
 }
 
-fn plant(home: &Path, folder: &str, name: &str, contents: &str, dates: Dates) -> Answer {
+fn plant(home: &Path, folder: &str, name: &str, contents: &str) -> Answer {
     if check_name(name, folder).is_err() {
         return Answer::Failed;
     }
@@ -392,15 +352,17 @@ fn plant(home: &Path, folder: &str, name: &str, contents: &str, dates: Dates) ->
         a => return a,
     }
     let path = home.join(folder).join(name);
+    // Like the files around it: private in a hidden folder, not in Documents.
+    // The dates stay as they are, too. Making it look older would give it away,
+    // because macOS also notes when a file last changed, which can't be set.
+    let mode = if is_hidden(folder) { 0o600 } else { 0o644 };
     // Fails if anything has that name: a file, a folder, a pipe or a link.
-    let mut f = match secure::create_only(&path) {
+    let mut f = match secure::create_only(&path, mode) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Answer::Taken,
         Err(_) => return Answer::Failed,
     };
-    let written = f
-        .write_all(contents.as_bytes())
-        .and_then(|()| f.set_times(dates.times()));
+    let written = f.write_all(contents.as_bytes());
     if written.is_err() {
         let _ = std::fs::remove_file(&path);
         return Answer::Failed;
@@ -449,6 +411,10 @@ fn remove_unchanged(path: &Path, contents: &str) -> Answer {
 // Names and contents
 // ---------------------------------------------------------------------------
 
+fn is_hidden(folder: &str) -> bool {
+    folder.split('/').any(|p| p.starts_with('.'))
+}
+
 /// Is `name` fine for a decoy in `folder`?
 fn check_name(name: &str, folder: &str) -> Result<()> {
     let ok = |c: char| c.is_ascii_alphanumeric() || "._- ".contains(c);
@@ -461,8 +427,7 @@ fn check_name(name: &str, folder: &str) -> Result<()> {
         bail!("the name can't start with a dot or a dash");
     }
     let n = name.to_ascii_lowercase();
-    let hidden = folder.split('/').any(|p| p.starts_with('.'));
-    if !hidden {
+    if !is_hidden(folder) {
         return Ok(());
     }
     if TOOL_PREFIXES.iter().any(|p| n.starts_with(p))
@@ -870,7 +835,6 @@ impl Commands<'_> {
         }
         let mut r = Random::new()?;
         let contents = random_contents(kind, &mut r)?;
-        let dates = Dates::random(&mut r)?;
         let candidates = match &chosen {
             Some(f) => vec![f.as_str()],
             None => kind.folders().to_vec(),
@@ -897,7 +861,6 @@ impl Commands<'_> {
                         folder: folder.to_owned(),
                         name: name.clone(),
                         contents: contents.clone(),
-                        dates,
                     },
                 )?;
                 match answer {
@@ -1196,12 +1159,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
-    const DATES: Dates = Dates {
-        created: 1,
-        modified: 2,
-        opened: 3,
-    };
-
     /// A throwaway home folder with `~/.ssh`, and a Leakky data folder.
     struct Mac {
         root: PathBuf,
@@ -1258,21 +1215,14 @@ mod tests {
         let md = std::fs::symlink_metadata(&p).unwrap();
         assert!(md.is_file());
         assert_eq!(md.mode() & 0o777, 0o600);
-        let age = SystemTime::now()
-            .duration_since(md.modified().unwrap())
-            .unwrap();
-        assert!(age > Duration::from_secs(29 * 86_400), "{age:?}");
-        assert!(age < Duration::from_secs(396 * 86_400), "{age:?}");
-        // dates like a real file's: none the same, none on a whole second
-        let (made, edited, read) = (
-            md.created().unwrap(),
-            md.modified().unwrap(),
-            md.accessed().unwrap(),
+        // natural dates: nothing for "last changed" to contradict
+        let modified = md.mtime() * 1_000_000_000 + md.mtime_nsec();
+        let changed = md.ctime() * 1_000_000_000 + md.ctime_nsec();
+        assert!(
+            (changed - modified).abs() < 50_000_000,
+            "{modified} {changed}"
         );
-        assert!(made < edited && edited < read && read < SystemTime::now());
-        for t in [made, edited] {
-            assert_ne!(t.duration_since(UNIX_EPOCH).unwrap().subsec_micros(), 0);
-        }
+        assert!(md.created().unwrap() <= md.modified().unwrap());
         assert_eq!(m.listed(), [p.as_str()]);
         let list = std::fs::symlink_metadata(m.data.join(LIST)).unwrap();
         assert_eq!(list.permissions().mode() & 0o777, 0o600);
@@ -1445,7 +1395,8 @@ mod tests {
         ] {
             let p = add(Kind::BankDetails, Some(given), None).unwrap();
             assert_eq!(p.parent(), Some(dir.as_path()), "{given}");
-            assert!(p.exists());
+            let mode = std::fs::symlink_metadata(&p).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o644, "like other files there");
         }
         // left to Leakky: Documents for papers, .ssh for keys
         let p = add(Kind::WalletBackup, None, None).unwrap();
@@ -1521,7 +1472,7 @@ mod tests {
         ] {
             assert!(check_name(n, "Documents").is_err(), "{n:?}");
             assert_eq!(
-                plant(Path::new("/nonexistent"), ".ssh", n, "", DATES),
+                plant(Path::new("/nonexistent"), ".ssh", n, ""),
                 Answer::Failed,
                 "the helper checks too: {n:?}"
             );

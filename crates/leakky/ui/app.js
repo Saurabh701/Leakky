@@ -41,6 +41,7 @@ const state = {
   appEvents: new Map(), // actor key → its recent flagged events
   tl: null, // Activity's day-by-day events, newest first
   tlMore: false,
+  decoys: null, // the Decoys page's list, only while it's open
   newIds: new Set(),
   knownIds: new Set(),
   firstLoadDone: false,
@@ -409,11 +410,12 @@ async function send(path, body) {
     body: JSON.stringify(body),
   });
   if (r.status === 401) throw new SignedOut();
-  if (r.status === 403) {
+  if (!r.ok) {
     const j = await r.json().catch(() => ({}));
-    if (j.error === "fresh_signin") throw new NeedsFreshSignin(j.message);
+    if (r.status === 403 && j.error === "fresh_signin") throw new NeedsFreshSignin(j.message);
+    // `said` is what the server says in words, if it does
+    throw Object.assign(new Error(`${path}: ${r.status}`), { said: j.message });
   }
-  if (!r.ok) throw new Error(`${path}: ${r.status}`);
   return r.json();
 }
 
@@ -518,6 +520,7 @@ const appButton = (text, action, primary) =>
 async function appSignIn(nonce) {
   const ok = await signInWith(nonce);
   if (ok) $("toast").hidden = true;
+  if (ok) state.decoys = null; // unlocked: ask for them again
   await refresh(true);
   return ok;
 }
@@ -1169,6 +1172,7 @@ async function refresh(resetEvents) {
     state.apps = apps;
     state.lastOk = Date.now();
     state.mode = health.mode;
+    if (route().page === "decoys") await loadDecoys();
     const rank = (s) => SEVS.length - SEVS.indexOf(s);
     state.data = {
       health, sum, tl, alerts, actors, kinds, notes, history, week,
@@ -1203,9 +1207,9 @@ async function refresh(resetEvents) {
   } finally {
     inflight = false;
   }
-  // Apps or Activity was opened meanwhile: its list wasn't asked for.
+  // Another page was opened meanwhile: its list wasn't asked for.
   const now = route().page;
-  if (now !== page && (now === "apps" || now === "activity")) await refresh();
+  if (now !== page && LOADS.includes(now)) await refresh();
 }
 
 /** Before the first answer there's nothing to draw a page from. */
@@ -1233,7 +1237,7 @@ function paint(force) {
   const { now, stats, ...rest } = health;
   const sig = JSON.stringify([
     page, id, key, state.alertTab, WIDE.matches, Math.floor(now / 60e3), rest, d.offline, blind, d.sum, d.tl, d.actors, d.notes, d.history, d.week, d.alerts,
-    state.apps, state.tl && [state.tl.length, state.tl[0] && state.tl[0].id], (state.appEvents.get(shownApp(d)) || []).map((e) => [e.id, e.severity]),
+    state.apps, state.decoys, state.tl && [state.tl.length, state.tl[0] && state.tl[0].id], (state.appEvents.get(shownApp(d)) || []).map((e) => [e.id, e.severity]),
     page === "home" ? stats && stats.events : stats && stats.sensors, stats && [stats.needs_access, stats.access_starting], $("page-activity").clientWidth, [...state.newIds], state.showInfo,
   ]);
   if (!force && sig === state.painted) return;
@@ -1254,6 +1258,7 @@ function paint(force) {
     setOptions($("f-kind"), d.kinds.map(([k, n]) => [k, `${k.replace(/_/g, " ")} (${fmtN.format(n)})`]), state.filters.kind, "All kinds");
     setOptions($("f-actor"), d.actors.map((a) => [a.key, who(a.key).name]), state.filters.actor, "All programs");
   }
+  if (page === "decoys") renderDecoys();
   if (page === "settings") {
     renderMonitoring(health);
     renderHistory(d.history, now);

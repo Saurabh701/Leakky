@@ -49,7 +49,7 @@
       check(`${label} opens from its address`, text("#page-title") === label && $$('[aria-current="page"]').length === 1, text("#page-title"));
     }
     history.back();
-    check("Back returns to the page before", await until(() => route().page === "activity"), location.hash);
+    check("Back returns to the page before", await until(() => route().page === PAGES.at(-2)[0]), location.hash);
 
     // Alerts: each one draws, and the picture never contradicts the title
     for (const a of state.data.attention) {
@@ -216,6 +216,68 @@
     const opened = { ts: 1, process: { exe: "/tmp/x" }, kind: { type: "file_open", path: "/Users/dev/.ssh/old-key.pem", access: "read" } };
     check("a decoy alert says it was a decoy", sentence(opened, true).includes("one of your decoys") && actionNode(opened, true).label === "One of your decoys", sentence(opened, true));
     check("a decoy alert is explained", explain(DECOY_RULE).title === "A program opened one of your decoys", explain(DECOY_RULE).title);
+
+    // Decoys: a stand-in for the root monitor, which isn't running here
+    const realSend = send;
+    const realRefresh = refresh;
+    refresh = async () => {}; // it would find out that this is a recording
+    const mine = [];
+    const asks = [];
+    let fresh = false;
+    send = async (path, ask) => {
+      asks.push(`${path} ${ask.do}`);
+      if (!fresh) throw new NeedsFreshSignin("");
+      if (ask.name === "id_rsa") throw Object.assign(new Error("x"), { said: "a tool could look for that name" });
+      const i = mine.findIndex((d) => d.path === ask.path);
+      if (i >= 0) mine.splice(i, 1);
+      const added = ask.do === "add" || ask.do === "replace" ? `/Users/dev/.ssh/${ask.name || "made-up.pem"}` : null;
+      if (added) mine.push({ path: added, kind: ask.kind || "ssh_key", planted_at: Date.now(), gone: false });
+      return { decoys: [...mine], added, left: false };
+    };
+    const decoyMode = state.mode;
+    try {
+      await go("#/decoys");
+      check("a recording says decoys aren't available", text("#decoy-list").includes("saved recording") && $("decoy-add").hidden, text("#decoy-list"));
+      state.mode = "live";
+      await loadDecoys();
+      paint(true);
+      check("decoys are locked without a recent sign-in", text("#decoy-list").includes("Only you should know") && $("decoy-add").hidden, text("#decoy-list"));
+      const before = asks.length;
+      await loadDecoys();
+      check("a locked page doesn't keep asking", asks.length === before, asks.length);
+      fresh = true;
+      state.decoys = null;
+      await loadDecoys();
+      paint(true);
+      check("no decoys yet offers to plant one", text("#decoy-list").includes("No decoys yet") && !$("decoy-add").hidden, text("#decoy-list"));
+      $("decoy-name").value = "id_rsa";
+      $("decoy-go").click();
+      await until(() => !$("decoy-go").disabled && !$("toast").hidden);
+      check("a refused name says why, and stays to be changed", text("#toast").includes("A tool could look for that name.") && $("decoy-name").value === "id_rsa", text("#toast"));
+      $("decoy-name").value = "old-nas.pem";
+      $("decoy-go").click();
+      check("a planted decoy is listed", await until(() => text("#decoy-list strong") === "~/.ssh/old-nas.pem" && $("decoy-name").value === ""), text("#decoy-list"));
+      check("the message doesn't name it", text("#toast").startsWith("Planted") && !text("#toast").includes("nas"), text("#toast"));
+      setBlur(true);
+      check("blur hides decoy names", $$("#decoy-list strong .private").length === 1, text("#decoy-list"));
+      setBlur(false);
+      press("#decoy-list button", "Replace");
+      press("#decoy-list button", "Yes, replace");
+      check("replace swaps it for a new one", await until(() => text("#decoy-list strong") === "~/.ssh/made-up.pem"), text("#decoy-list"));
+      press("#decoy-list button", "Remove");
+      press("#decoy-list button", "Yes, remove");
+      check("remove empties the list", await until(() => text("#decoy-list").includes("No decoys yet")), text("#decoy-list"));
+      mine.push({ path: "/Users/dev/.ssh/gone.pem", kind: "ssh_key", planted_at: 1, gone: true });
+      await loadDecoys();
+      paint(true);
+      check("a missing decoy says so", text("#decoy-list").includes("no longer there"), text("#decoy-list"));
+      await go("#/home");
+      check("leaving the page forgets the list", state.decoys === null, JSON.stringify(state.decoys));
+    } finally {
+      send = realSend;
+      refresh = realRefresh;
+      state.mode = decoyMode;
+    }
 
     // Names come from programs we don't trust
     const evil = "<img src=x onerror=window.pwned=1>";

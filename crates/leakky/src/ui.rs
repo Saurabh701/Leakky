@@ -46,6 +46,7 @@ const SHELL_JS: &str = include_str!("../ui/shell.js");
 const HOME_JS: &str = include_str!("../ui/home.js");
 const ALERTS_JS: &str = include_str!("../ui/alerts.js");
 const PAGES_JS: &str = include_str!("../ui/pages.js");
+const DECOYS_JS: &str = include_str!("../ui/decoys.js");
 const APP_CSS: &str = include_str!("../ui/app.css");
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
@@ -184,7 +185,7 @@ const SESSION_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Muting hides alerts for days, so it needs a recent sign-in (which takes
 /// your password). Someone who copied a browser's saved session can still
 /// look and dismiss (dismissed alerts come back), but can't silence things.
-const FRESH_SIGNIN: Duration = Duration::from_secs(15 * 60);
+pub const FRESH_SIGNIN: Duration = Duration::from_secs(15 * 60);
 
 impl UiState {
     pub fn new(
@@ -633,6 +634,42 @@ async fn set_status(
     )
 }
 
+/// POST /api/decoys: list, add, replace or remove decoys. Even looking needs
+/// a recent sign-in: only the user should know where they are.
+async fn decoys(
+    State(st): State<Arc<UiState>>,
+    headers: HeaderMap,
+    Json(ask): Json<crate::decoys::Ask>,
+) -> ApiResult {
+    use crate::dashboard::DecoysError;
+    if headers.get("x-leakky").and_then(|v| v.to_str().ok()) != Some("1") {
+        return Ok((StatusCode::FORBIDDEN, "missing X-Leakky header").into_response());
+    }
+    let answer = match &st.writer {
+        _ if !st.fresh(&headers) => Err(DecoysError::NotFresh),
+        Writer::Daemon(link) => link.decoys(ask).await,
+        Writer::Direct(_) => Err(DecoysError::Failed(
+            "this is a saved recording, so there are no decoys here".into(),
+        )),
+    };
+    Ok(match answer {
+        Ok(v) => Json(v).into_response(),
+        Err(DecoysError::NotFresh) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "fresh_signin",
+                "message": "Decoys need a sign-in from the last 15 minutes. Run `sudo leakky ui`, then use the tab it opens."
+            })),
+        )
+            .into_response(),
+        Err(DecoysError::Failed(m)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "failed", "message": m})),
+        )
+            .into_response(),
+    })
+}
+
 async fn audit(State(st): State<Arc<UiState>>, Query(q): Query<RangeQ>) -> ApiResult {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     with_store(&st, move |s| s.audit(limit)).await
@@ -738,6 +775,7 @@ pub fn router(st: Arc<UiState>) -> Router {
                 },
             ),
         )
+        .route("/api/decoys", post(decoys))
         .route("/api/audit", get(audit))
         .route("/api/actors", get(actors))
         .route("/api/kinds", get(kinds))
@@ -773,6 +811,10 @@ pub fn router(st: Arc<UiState>) -> Router {
         .route(
             "/pages.js",
             get(|| async { asset("text/javascript; charset=utf-8", PAGES_JS) }),
+        )
+        .route(
+            "/decoys.js",
+            get(|| async { asset("text/javascript; charset=utf-8", DECOYS_JS) }),
         )
         .route(
             "/app.css",
@@ -1005,7 +1047,7 @@ mod tests {
             .split(['"', '\''])
             .filter(|s| s.starts_with('/') && (s.ends_with(".js") || s.ends_with(".css")))
             .collect();
-        assert_eq!(assets.len(), 7, "{assets:?}");
+        assert_eq!(assets.len(), 8, "{assets:?}");
         for a in assets {
             let (s, _, text) = status(&r, req("GET", a, h).body(Body::empty()).unwrap()).await;
             assert_eq!(s, StatusCode::OK, "{a}");
@@ -1224,6 +1266,43 @@ mod tests {
         let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
         let actions: Vec<&str> = rows.iter().filter_map(|r| r["action"].as_str()).collect();
         assert_eq!(actions, ["mute", "dismiss", "unmute", "mute"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn even_seeing_decoys_needs_a_recent_signin() {
+        let (st, dir) = state();
+        let r = router(st.clone());
+        let (old, fresh) = ("a".repeat(64), "b".repeat(64));
+        {
+            let mut s = st.sessions.lock().unwrap();
+            let before = Instant::now() - FRESH_SIGNIN - Duration::from_secs(1);
+            s.insert(old.clone(), before);
+            s.insert(fresh.clone(), Instant::now());
+        }
+        let post = |sid: &str, csrf: bool, body: &str| {
+            let mut b = req("POST", "/api/decoys", "127.0.0.1:7878")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-leakky-session", sid);
+            if csrf {
+                b = b.header("x-leakky", "1");
+            }
+            b.body(Body::from(body.to_owned())).unwrap()
+        };
+        let list = r#"{"do":"list"}"#;
+        let (s, _, _) = status(&r, post("nobody", true, list)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, _, body) = status(&r, post(&old, true, list)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(body.contains("fresh_signin"), "{body}");
+        let (s, _, _) = status(&r, post(&fresh, false, list)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "CSRF header required");
+        // a recording has no root monitor to ask
+        let (s, _, body) = status(&r, post(&fresh, true, list)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(body.contains("saved recording"), "{body}");
+        let (s, _, _) = status(&r, post(&fresh, true, r#"{"do":"plant"}"#)).await;
+        assert!(s.is_client_error());
         std::fs::remove_dir_all(dir).ok();
     }
 

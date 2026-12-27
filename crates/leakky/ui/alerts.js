@@ -163,6 +163,7 @@ function story(a) {
     a.last_confidence && a.last_confidence !== "high"
       ? h("p", { className: "warn", text: "Leakky can't tell exactly which add-on did this: they all run inside the code editor." })
       : null,
+    decoy ? h("p", {}, "Whoever ran this may now know the decoy's name. ", h("a", { href: "#/decoys", text: "Replace it in Decoys" }), ".") : null,
     ...statusBox(a, sentences.join(" Then: ")),
     h("button", { type: "button", className: "link", text: "Technical details", onclick: () => openAlert(a.id) }),
   ].filter(Boolean);

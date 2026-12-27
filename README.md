@@ -294,7 +294,8 @@ behaviour: dismiss them, or mark them "normal for this app".
 
 **What are decoys?**
 Fake secrets you plant yourself. Nothing on your Mac needs them, so a program that opens one is
-looking through your files, and you get an "Act now" alert. They're off until you add one:
+looking through your files, and you get an "Act now" alert. They're off until you add one, in the
+app's **Decoys** tab (it asks for your password) or in Terminal:
 
 ```sh
 sudo leakky decoys add                # a fake SSH key (or: cloud-login, passwords)

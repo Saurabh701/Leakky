@@ -286,6 +286,11 @@ in the data folder) and never writes in a home folder; a helper process drops to
 creates the file (`O_EXCL|O_NOFOLLOW`) or deletes it if its contents are still what was planted. The
 daemon checks the list for changes every 10 s. File events by `leakky decoys` itself are ignored.
 
+The dashboard's **Decoys** tab does the same through the daemon (`Decoys` / `DecoysResult` on the
+channel in §8). Even listing them needs a sign-in from the last 15 minutes. The dashboard checks the
+session, and the daemon separately checks that it issued a sign-in that recently, so a bug in the web
+server alone can't reveal or change decoys. The page never gets their contents.
+
 ### 6.4 Scoring
 `risk(actor) = Σ severity_weight(finding) · e^(−Δt/τ)`, τ = 24 h. Drives the
 dashboard ordering and the "notify" threshold (default: any `high`+ alert notifies
@@ -380,7 +385,7 @@ launchd (system domain)
      ├─ eslogger …             (root, child; restarted with backoff if it dies)
      ├─ nettop / lsof          (short-lived, polled)
      └─ leakky dashboard    (child, runs as _leakky: web server on 127.0.0.1)
-          ▲ stdin/stdout JSON lines: Init, Nonce, Live ▶ / ◀ Ready, BindFailed, SetStatus
+          ▲ stdin/stdout JSON lines: Init, Nonce, Live ▶ / ◀ Ready, BindFailed, SetStatus, Decoys
 ```
 
 - **Privilege separation.** The web server never runs as root. The
@@ -389,7 +394,7 @@ launchd (system domain)
   empty environment. The data dir is root:_leakky 0750. The DB and its -wal/-shm
   files are root:_leakky 0640, read through a read-only SQLite connection. Everything
   else in the data dir (token, snapshots, run state, raw samples, control socket) stays
-  root-only 0600. The dashboard's only way to change anything is `SetStatus` over the
+  root-only 0600. The dashboard's only ways to change anything are `Decoys` (§6.3b) and `SetStatus` over the
   pipe; the daemon re-validates it (status, ≤ 1000 ids, ≤ 3650 days, client label
   sanitised, 64 KB line cap), applies it and audits it. The daemon restarts a dashboard
   that dies, and names whoever holds the port when it can't bind (lsof needs root).

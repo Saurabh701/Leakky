@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::os::macos::fs::FileTimesExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -636,10 +636,13 @@ impl Commands<'_> {
     /// One command at a time, or two could each save a list without the
     /// other's decoy.
     fn lock(&self) -> Result<std::fs::File> {
+        // Root-only: the dashboard's account can enter this folder, and one
+        // that can open the file could hold the lock forever.
         let f = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
+            .mode(0o600)
             .open(self.dir.join(LOCK))?;
         f.lock()?;
         Ok(f)
@@ -837,6 +840,93 @@ pub fn run(db: &Path, req: Request) -> Result<bool> {
     }
 }
 
+/// What the Decoys page can ask for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Ask {
+    List,
+    Add {
+        kind: Kind,
+        /// None: make one up.
+        name: Option<String>,
+    },
+    /// By path, not number: the list may have changed since it was shown.
+    Remove {
+        path: String,
+    },
+    /// Plant a new one of the same kind, then remove this one.
+    Replace {
+        path: String,
+    },
+}
+
+/// The root daemon's answer to the Decoys page: the list afterwards, and
+/// whether a changed file was left where it is. Whether the user signed in
+/// recently has been checked by then. Blocks: runs the helper.
+pub fn answer(dir: &Path, ask: &Ask) -> Result<serde_json::Value> {
+    if let Err(e) = secure::check_trusted(dir) {
+        bail!("not safe to keep the list there: {e}");
+    }
+    let c = Commands {
+        dir,
+        ask: &ask_helper,
+    };
+    c.answer(ask, &owner)
+}
+
+impl Commands<'_> {
+    fn answer(&self, ask: &Ask, owner: &dyn Fn() -> Result<Owner>) -> Result<serde_json::Value> {
+        let mut left = false;
+        let mut added = None;
+        match ask {
+            Ask::List => {}
+            Ask::Add { kind, name } => added = Some(self.add(&owner()?, *kind, name.as_deref())?),
+            Ask::Remove { path } => left = self.remove_path(path)?,
+            Ask::Replace { path } => {
+                let list = List::load(self.dir)?;
+                let Some(old) = list.decoys.iter().find(|d| d.path == *path) else {
+                    bail!("that decoy isn't on the list any more");
+                };
+                // For whoever the old one was for, and before it goes, so
+                // that a failure never leaves the user with none.
+                let home = Path::new(path).ancestors().nth(2).context("odd path")?;
+                let who = Owner {
+                    uid: old.uid,
+                    home: home.to_owned(),
+                };
+                added = Some(self.add(&who, old.kind, None)?);
+                left = self.remove_path(path)?;
+            }
+        }
+        let decoys: Vec<_> = List::load(self.dir)?
+            .decoys
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "path": d.path,
+                    "kind": d.kind,
+                    "planted_at": d.planted_at,
+                    "gone": std::fs::symlink_metadata(&d.path).is_err(),
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({"decoys": decoys, "added": added, "left": left}))
+    }
+
+    /// True if the file was changed since, so it was left where it is.
+    fn remove_path(&self, path: &str) -> Result<bool> {
+        let list = List::load(self.dir)?;
+        let Some(i) = list.decoys.iter().position(|d| d.path == path) else {
+            bail!("that decoy isn't on the list any more");
+        };
+        let r = self.remove(Some(&[i + 1]))?;
+        if !r.failed.is_empty() {
+            bail!("couldn't delete the file, so Leakky is still watching it");
+        }
+        Ok(!r.left.is_empty())
+    }
+}
+
 /// A decoy's file name → what an export calls it.
 pub fn export_names(paths: &[String]) -> Vec<(String, String)> {
     let mut seen = HashSet::new();
@@ -934,6 +1024,65 @@ mod tests {
         std::fs::remove_file(&second).unwrap();
         assert_eq!(m.commands().remove(None).unwrap().deleted, 1);
         assert!(m.listed().is_empty());
+    }
+
+    #[test]
+    fn the_page_can_add_replace_and_remove() {
+        let m = Mac::new("page");
+        let c = m.commands();
+        let ask = |a: Ask| c.answer(&a, &|| Ok(m.owner()));
+        let shown = |v: &serde_json::Value| -> Vec<String> {
+            let d = v["decoys"].as_array().unwrap();
+            d.iter()
+                .map(|d| d["path"].as_str().unwrap().into())
+                .collect()
+        };
+        assert!(shown(&ask(Ask::List).unwrap()).is_empty());
+        let v = ask(Ask::Add {
+            kind: Kind::Passwords,
+            name: Some("old-notes.txt".into()),
+        })
+        .unwrap();
+        let first = m.ssh("old-notes.txt").to_string_lossy().into_owned();
+        assert_eq!(shown(&v), [first.as_str()]);
+        assert_eq!(v["added"], first.as_str());
+        assert_eq!(v["decoys"][0]["kind"], "passwords");
+        assert!(!v.to_string().contains("contents"), "never sent to a page");
+        let bad = Ask::Add {
+            kind: Kind::SshKey,
+            name: Some("../x".into()),
+        };
+        assert!(ask(bad).is_err());
+
+        let v = ask(Ask::Replace {
+            path: first.clone(),
+        })
+        .unwrap();
+        let second = shown(&v);
+        assert_eq!(second.len(), 1);
+        assert_ne!(second[0], first);
+        assert_eq!(v["decoys"][0]["kind"], "passwords");
+        assert!(!Path::new(&first).exists() && Path::new(&second[0]).exists());
+
+        // only what's on the list can be removed
+        std::fs::write(m.ssh("id_rsa"), "real").unwrap();
+        let real = m.ssh("id_rsa").to_string_lossy().into_owned();
+        for a in [
+            Ask::Remove { path: real.clone() },
+            Ask::Replace { path: real.clone() },
+            Ask::Remove { path: first },
+        ] {
+            assert!(ask(a).is_err());
+        }
+        assert!(Path::new(&real).exists());
+
+        std::fs::write(&second[0], "mine now").unwrap();
+        let v = ask(Ask::Remove {
+            path: second[0].clone(),
+        })
+        .unwrap();
+        assert_eq!(v["left"], true);
+        assert!(shown(&v).is_empty() && Path::new(&second[0]).exists());
     }
 
     #[test]

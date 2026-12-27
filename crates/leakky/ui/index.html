@@ -144,6 +144,40 @@
     </details>
   </div>
 
+  <div id="page-decoys" class="page narrow" hidden>
+    <p class="muted lede">A decoy is a fake password or key that you plant. Nothing honest needs it, so if a program opens it, Leakky alerts you at once.</p>
+    <section class="card">
+      <div class="card-h"><h2>Your decoys</h2><span id="decoy-n" class="muted"></span></div>
+      <div id="decoy-list" class="items"></div>
+    </section>
+    <form id="decoy-add" class="card" hidden>
+      <h2>Plant a decoy</h2>
+      <label class="set-row">
+        <span><strong>What should it look like?</strong><span class="muted">Leakky writes random contents. Nothing in it works anywhere.</span></span>
+        <select id="decoy-kind" class="field">
+          <option value="ssh_key">SSH key</option>
+          <option value="cloud_login">Cloud login</option>
+          <option value="passwords">Password list</option>
+        </select>
+      </label>
+      <label class="set-row">
+        <span><strong>File name</strong><span class="muted">Leave it empty and Leakky makes up an ordinary-looking one.</span></span>
+        <input id="decoy-name" class="field" type="text" maxlength="64" placeholder="Made up for you" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </label>
+      <div class="more-row"><button id="decoy-go" class="btn primary" type="submit">Plant it</button></div>
+    </form>
+    <details class="block fold">
+      <summary><h2>Good to know</h2></summary>
+      <ul class="notes-list">
+        <li>Decoys go in your <code>.ssh</code> or <code>.aws</code> folder, only if you already have it. Nothing is ever replaced.</li>
+        <li>Keep the names to yourself. After an alert, replace that decoy, because its name may now be known.</li>
+        <li>A backup, search or antivirus program may open one. In that alert, choose that it's normal for that program.</li>
+        <li>Opening one with Finder, TextEdit or another Apple app doesn't set it off.</li>
+        <li>Removing a decoy deletes the file only if its contents haven't changed.</li>
+      </ul>
+    </details>
+  </div>
+
   <div id="page-settings" class="page narrow" hidden>
     <section class="card">
       <h2>This page</h2>
@@ -200,6 +234,7 @@
 <script src="/home.js"></script>
 <script src="/alerts.js"></script>
 <script src="/pages.js"></script>
+<script src="/decoys.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

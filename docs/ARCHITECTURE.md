@@ -281,6 +281,11 @@ LK-DECOY-001 (**critical**). It replaces the file rules for that event, so there
 arms LK-SEQ-001. The path is in the stored event only: not in the finding's text, the log or the
 notification. `leakky replay --decoys FILE` tests this offline.
 
+`leakky decoys` (`crates/leakky/src/decoys.rs`) plants them. The root command keeps `decoys.json` (0600,
+in the data folder) and never writes in a home folder; a helper process drops to the user first, then
+creates the file (`O_EXCL|O_NOFOLLOW`) or deletes it if its contents are still what was planted. The
+daemon checks the list for changes every 10 s. File events by `leakky decoys` itself are ignored.
+
 ### 6.4 Scoring
 `risk(actor) = Σ severity_weight(finding) · e^(−Δt/τ)`, τ = 24 h. Drives the
 dashboard ordering and the "notify" threshold (default: any `high`+ alert notifies

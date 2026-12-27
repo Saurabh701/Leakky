@@ -327,8 +327,8 @@ impl Engine {
     }
 
     /// Replace the list of decoys. `own_exe` is Leakky's own program: its
-    /// `decoys` commands open a decoy to check it's unchanged, which isn't
-    /// worth an alert.
+    /// `decoys` commands open decoys and change the list in Leakky's data
+    /// folder, which isn't worth an alert.
     pub fn set_decoys<S: AsRef<str>>(
         &mut self,
         paths: impl IntoIterator<Item = S>,
@@ -343,7 +343,7 @@ impl Engine {
         let EventKind::FileOpen { path, .. } = &ev.kind else {
             return false;
         };
-        !self.decoys.is_empty() && self.decoys.contains(&decoy_key(path)) && !self.is_own(ev)
+        !self.decoys.is_empty() && self.decoys.contains(&decoy_key(path))
     }
 
     /// `leakky decoys …` itself: by program and command, so running another
@@ -407,6 +407,9 @@ impl Engine {
         let kind = kind_name(&ev.kind);
         if ALWAYS_KEEP.contains(&kind) {
             return true;
+        }
+        if kind.starts_with("file_") && self.is_own(ev) {
+            return false;
         }
         let decoy = self.opens_decoy(ev);
         if !decoy && !self.rules.kind_of_interest(kind) {
@@ -859,6 +862,24 @@ mod tests {
         assert!(!hit(by(OWN, &["leakky", "decoys", "helper"])));
         assert!(hit(by(OWN, &["leakky", "export", DECOY])));
         assert!(hit(by("/tmp/leakky", &["leakky", "decoys", "helper"])));
+        // Saving the list in Leakky's own folder isn't tampering either.
+        let saves = |args: &[&str]| {
+            let rules = RuleSet::from_sources(&[(
+                "t.yaml".into(),
+                "- {id: SELF, title: t, severity: high, when: {kind: file_create, path_glob: \"/Library/Application Support/Leakky/**\"}}".into(),
+            )])
+            .unwrap();
+            let resolver = ActorResolver::new(&ActorsConfig::default()).unwrap();
+            let mut e = Engine::new(EngineConfig::default(), rules, resolver);
+            e.set_decoys(Vec::<String>::new(), Some(OWN.into()));
+            let mut ev = by(OWN, args);
+            ev.kind = EventKind::FileCreate {
+                path: "/Library/Application Support/Leakky/decoys.json".into(),
+            };
+            e.process(ev).findings.len()
+        };
+        assert_eq!(saves(&["leakky", "decoys", "add"]), 0);
+        assert_eq!(saves(&["leakky", "export"]), 1);
     }
 
     #[test]

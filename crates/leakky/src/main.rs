@@ -5,6 +5,7 @@
 mod cleanup;
 mod config;
 mod dashboard;
+mod decoys;
 mod doctor;
 mod export;
 mod health;
@@ -136,10 +137,47 @@ enum Cmd {
         #[arg(long)]
         keep_network: bool,
     },
+    /// Plant fake secrets that alert you when a program opens one (needs sudo)
+    Decoys {
+        #[arg(long, hide = true, default_value = lk_store::DEFAULT_DB_PATH)]
+        db: PathBuf,
+        #[command(subcommand)]
+        cmd: DecoysCmd,
+    },
     /// Rule maintenance
     Rules {
         #[command(subcommand)]
         cmd: RulesCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum DecoysCmd {
+    /// Create a fake secret in ~/.ssh or ~/.aws and watch it
+    Add {
+        #[arg(value_enum, default_value_t = decoys::Kind::SshKey)]
+        kind: decoys::Kind,
+        /// Ask for a file name instead of making one up
+        #[arg(long)]
+        choose_name: bool,
+    },
+    /// Show your decoys
+    List,
+    /// Delete decoys, unless they were changed since
+    Remove {
+        /// Their numbers in `leakky decoys list`
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        numbers: Vec<usize>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Internal: creates or deletes one file as the user, not as root
+    #[command(hide = true)]
+    Helper {
+        #[arg(long)]
+        uid: Option<u32>,
+        #[arg(long)]
+        gid: Option<u32>,
     },
 }
 
@@ -284,6 +322,18 @@ async fn main() -> ExitCode {
         Cmd::Rules {
             cmd: RulesCmd::Check,
         } => rules_check(rules),
+        Cmd::Decoys { db, cmd } => match cmd {
+            DecoysCmd::Helper { uid, gid } => {
+                return ExitCode::from(decoys::run_helper(uid.zip(gid)))
+            }
+            DecoysCmd::Add { kind, choose_name } => {
+                decoys::run(&db, decoys::Request::Add { kind, choose_name })
+            }
+            DecoysCmd::List => decoys::run(&db, decoys::Request::List),
+            DecoysCmd::Remove { numbers, all } => {
+                decoys::run(&db, decoys::Request::Remove { numbers, all })
+            }
+        },
         Cmd::Export {
             file,
             alert,
@@ -296,6 +346,7 @@ async fn main() -> ExitCode {
                 (Some(f), None) => export::Input::File(f),
                 (None, None) => unreachable!("clap requires FILE or --alert"),
             },
+            data_dir: db.parent().unwrap_or(std::path::Path::new("/")),
             keep_paths,
             keep_network,
         }),

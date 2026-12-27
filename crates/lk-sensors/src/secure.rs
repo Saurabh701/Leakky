@@ -72,6 +72,30 @@ pub fn create_private(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Create `path` (0600) only if nothing has that name yet: a file, folder,
+/// pipe or link there makes this fail and stays as it is.
+pub fn create_only(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Open an ordinary file for reading. Refuses links, folders and devices,
+/// and doesn't wait on a pipe.
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(f)
+}
+
 /// `mkdir -p` with 0700 for the directories it creates, and tighten an
 /// existing `dir` to 0700 when we own it.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {

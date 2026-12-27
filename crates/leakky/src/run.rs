@@ -229,6 +229,18 @@ fn watched_process(uid: Option<u32>, console: Option<u32>) -> bool {
     }
 }
 
+/// Watch the decoys now on the list, if it changed. A list that can't be read
+/// leaves the ones already watched as they are.
+fn load_decoys(w: &mut crate::decoys::Watcher, engine: &mut Engine, own_exe: &Option<String>) {
+    match w.changed() {
+        Some(Ok(paths)) => engine.set_decoys(paths, own_exe.clone()),
+        Some(Err(e)) => {
+            tracing::warn!(error = %format!("{e:#}"), "can't read the list of decoys")
+        }
+        None => {}
+    }
+}
+
 /// The signals that stop the daemon cleanly, and how each is recorded in
 /// the run state (shown as "Leakky was not running" at the next start).
 struct StopSignals {
@@ -333,6 +345,12 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
     for p in &snapshot {
         engine.table.upsert(p, start);
     }
+    let own_exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let mut decoys = crate::decoys::Watcher::new(data_dir);
+    load_decoys(&mut decoys, &mut engine, &own_exe);
     let mut pl = Pipeline::new(engine, store);
     let nb = pl.load_baselines()?;
     // Bring the database within its 60 MB budget before watching (an older
@@ -643,6 +661,7 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
             }
             _ = health_tick.tick() => {
                 let now = now_ms();
+                load_decoys(&mut decoys, &mut pl.engine, &own_exe);
                 let at_screen = lk_sensors::console_uid();
                 if let (Some(n), Some(uid)) = (notifier.flush(now, at_screen.is_some()), at_screen) {
                     crate::notify::send(n, uid);

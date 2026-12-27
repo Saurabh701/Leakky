@@ -7,7 +7,8 @@
 //! What is scrubbed (see [`Scrubber`]):
 //! - token-shaped secrets (the storage redaction, applied to every string);
 //! - user names (`/Users/<name>` and the bare name), the account's full name
-//!   and this Mac's names;
+//!   and this Mac's names. One- and two-letter names too, except where they
+//!   are a command's switch (`-c`) or part of an IP address;
 //! - email addresses;
 //! - file and folder names in home folders and on other volumes, and relative
 //!   paths in commands, except dot-folders, `Library`,
@@ -119,13 +120,18 @@ static PATH_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?x)
         (?:') (?P<p1>(?:/Users/|/Volumes/|~/)[^']*) '
       | (?:") (?P<p2>(?:/Users/|/Volumes/|~/)[^"]*) "
-      | (?:^|[^\w./~-]) (?P<p3>(?:/Users/|/Volumes/|~/)(?:\\.|[^\s"':;,=|&<>()\\])*)"#,
+      | (?:^|[^\w./~-]|file://(?:localhost)?|(?:^|\s)-[A-Za-z])
+        (?P<p3>(?:/Users/|/Volumes/|~/)(?:\\.|[^\s"':;,=|&<>()\\])*)
+      # Home folders after anything else: /System/Volumes/Data/Users/…
+      | (?P<p4>/Users/(?:\\.|[^\s"':;,=|&<>()\\])*)"#,
     )
     .unwrap()
 });
-/// `--file=/Users/me/My Work/x` as one argument: the path runs to the end.
-static OPTION_PATH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(-[\w-]+=)((?:/Users/|/Volumes/|~/).*)$").unwrap());
+/// `--file=/Users/me/My Work/x`, `-I/Users/…` or `/System/Volumes/Data/Users/…`
+/// as one argument: the path runs to the end.
+static OPTION_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(-[\w-]+=|-[A-Za-z]|/System/Volumes/Data)((?:/Users/|/Volumes/|~/).*)$").unwrap()
+});
 /// `clients/acme/plan.txt` in a command. Not `@scope/package` (which AI tool
 /// plug-in ran matters) and not `https://…`.
 static RELATIVE_PATH: LazyLock<Regex> = LazyLock::new(|| {
@@ -153,6 +159,14 @@ static URL_SHORT_HOST: LazyLock<Regex> = LazyLock::new(|| {
 });
 static IPV4: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|[^0-9.])((\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}))(?:$|[^0-9.])").unwrap()
+});
+
+/// What [`Scrubber::part`] writes.
+static PLACEHOLDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^p\d+(\.[[:alnum:]]{1,10})?$").unwrap());
+/// `-c`, `--ab`, `+x`: a switch, even if someone is called that.
+static SHORT_SWITCH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:^|[\s"'`(;|&])([-+]{1,2}[[:alnum:]]{1,2})(?:$|[\s"'`);|&=:,])"#).unwrap()
 });
 
 /// Folders directly in a home folder whose names are standard, not personal.
@@ -218,6 +232,8 @@ pub struct Scrubber {
     v6: HashMap<Ipv6Addr, Ipv6Addr>,
     v6_nets: HashMap<[u16; 3], u16>,
     parts: HashMap<String, String>,
+    /// Real IPv4 addresses that were replaced, and what took their place.
+    v4: HashMap<String, String>,
     t0: Option<i64>,
     pub stats: Stats,
 }
@@ -236,6 +252,7 @@ impl Scrubber {
             v6: HashMap::new(),
             v6_nets: HashMap::new(),
             parts: HashMap::new(),
+            v4: HashMap::new(),
             t0: None,
             stats: Stats::default(),
         };
@@ -261,7 +278,7 @@ impl Scrubber {
     }
 
     fn add_name(&mut self, n: &str, fake: &str) {
-        if n.chars().count() >= 3 && !self.names.iter().any(|(o, _)| o == n) {
+        if !n.is_empty() && !self.names.iter().any(|(o, _)| o == n) {
             self.names.push((n.to_owned(), fake.to_owned()));
             self.names.sort_by_key(|(o, _)| std::cmp::Reverse(o.len()));
         }
@@ -302,7 +319,7 @@ impl Scrubber {
             }
             for u in self.known_users.clone() {
                 let mut seen = false;
-                replace_word(s, &u, "", |_| seen = true);
+                replace_name(s, &u, "", |_| seen = true);
                 if seen {
                     self.add_user(&u);
                 }
@@ -352,7 +369,10 @@ impl Scrubber {
         match v {
             Value::String(s) => *s = self.scrub_text(s, command),
             Value::Array(a) => a.iter_mut().for_each(|x| self.walk(x, command)),
-            Value::Object(o) => o.iter_mut().for_each(|(k, x)| self.walk(x, k == "args")),
+            Value::Object(o) => o
+                .iter_mut()
+                .filter(|(k, x)| !is_tag(k, x))
+                .for_each(|(k, x)| self.walk(x, k == "args")),
             _ => {}
         }
     }
@@ -387,10 +407,13 @@ impl Scrubber {
         out = self.paths_in_text(&out, command);
         // Full and machine names first: they can contain the user name.
         for (orig, fake) in self.names.clone() {
+            if is_short(&orig) {
+                continue;
+            }
             out = replace_word(&out, &orig, &fake, |n| self.stats.names += n);
         }
         for (orig, fake) in self.users.clone() {
-            if orig.chars().count() >= 3 {
+            if !is_short(&orig) {
                 out = replace_word(&out, &orig, &fake, |n| self.stats.users += n);
             }
         }
@@ -407,6 +430,17 @@ impl Scrubber {
                     Err(_) => c[0].to_owned(),
                 })
                 .into_owned();
+        }
+        // Short names last, when addresses are complete and can be told apart.
+        for (orig, fake) in self.users.clone() {
+            if is_short(&orig) {
+                out = replace_name(&out, &orig, &fake, |n| self.stats.users += n);
+            }
+        }
+        for (orig, fake) in self.names.clone() {
+            if is_short(&orig) {
+                out = replace_name(&out, &orig, &fake, |n| self.stats.names += n);
+            }
         }
         out
     }
@@ -427,7 +461,12 @@ impl Scrubber {
         let mut out = String::with_capacity(s.len());
         let mut last = 0;
         for c in PATH_IN_TEXT.captures_iter(s) {
-            let path = c.name("p1").or(c.name("p2")).or(c.name("p3")).unwrap();
+            let path = c
+                .name("p1")
+                .or(c.name("p2"))
+                .or(c.name("p3"))
+                .or(c.name("p4"))
+                .unwrap();
             out.push_str(&self.between_paths(&s[last..path.start()], command));
             out.push_str(&self.any_path(path.as_str()));
             last = path.end();
@@ -502,50 +541,19 @@ impl Scrubber {
 
     fn home_tail(&mut self, tail: &str) -> String {
         let comps: Vec<&str> = tail.split('/').collect();
-        let mut out: Vec<String> = Vec::with_capacity(comps.len());
-        // Index from which names are kept as they are.
-        let mut keep_from: Option<usize> = None;
-        let mut library_at: Option<usize> = None;
-        for (i, c) in comps.iter().enumerate() {
-            let keep = keep_from.is_some_and(|k| i >= k)
-                || c.is_empty()
-                || *c == "."
-                || *c == ".."
-                || (i == 0 && STANDARD_HOME_DIRS.contains(c))
-                || STANDARD_NAMES.contains(c)
-                || c.starts_with('.');
-            if keep_from.is_none() {
-                if i == 0 && *c == "Library" {
-                    library_at = Some(0);
-                    keep_from = Some(1);
-                } else if *c == "node_modules"
-                    || (c.starts_with('.') && *c != "." && *c != ".." && *c != ".Trash")
-                {
-                    keep_from = Some(i + 1);
-                }
-            }
-            // iCloud Drive and cloud-storage folders hold the user's own files.
-            if let Some(l) = library_at {
-                for pat in LIBRARY_CONTENT {
-                    let end = l + pat.len();
-                    if i == end
-                        && comps.len() > end
-                        && pat
-                            .iter()
-                            .zip(&comps[l + 1..=end])
-                            .all(|(p, c)| *p == "*" || p == c)
-                    {
-                        keep_from = None;
-                        library_at = None;
+        let out: Vec<String> = comps
+            .iter()
+            .zip(kept_parts(&comps))
+            .map(
+                |(c, keep)| {
+                    if keep {
+                        (*c).to_owned()
+                    } else {
+                        self.part(c)
                     }
-                }
-            }
-            if keep {
-                out.push((*c).to_owned());
-            } else {
-                out.push(self.part(c));
-            }
-        }
+                },
+            )
+            .collect();
         out.join("/")
     }
 
@@ -616,7 +624,9 @@ impl Scrubber {
                 }
             });
             self.stats.addresses += 1;
-            out.push_str(&format!("{}.{}.{}.{}", net[0], net[1], net[2], o[3]));
+            let fake = format!("{}.{}.{}.{}", net[0], net[1], net[2], o[3]);
+            out.push_str(&fake);
+            self.v4.insert(m.as_str().to_owned(), fake);
             last = m.end();
         }
         out.push_str(&s[last..]);
@@ -657,14 +667,160 @@ impl Scrubber {
             .chain(id.users.iter())
             .chain(id.full_names.iter())
             .chain(id.machine_names.iter())
-            .filter(|s| s.chars().count() >= 3 && !matches!(s.as_str(), "dev" | "mac"))
+            .filter(|s| !s.is_empty() && !matches!(s.as_str(), "dev" | "mac"))
             .cloned()
             .collect();
         if !self.keep_network {
             v.extend(self.hosts.keys().cloned());
         }
         v.extend(self.emails.keys().cloned());
+        v.sort();
+        v.dedup();
         v
+    }
+
+    /// Private strings still in the scrubbed events.
+    fn leaks(&self, id: &Identity, events: &[Event]) -> Vec<String> {
+        let values: Vec<Value> = events
+            .iter()
+            .filter_map(|e| serde_json::to_value(e).ok())
+            .collect();
+        let mut strings = vec![];
+        values.iter().for_each(|v| collect_strings(v, &mut strings));
+        let mut out: Vec<String> = self
+            .private_strings(id)
+            .into_iter()
+            .filter(|p| {
+                strings.iter().any(|s| {
+                    let mut found = false;
+                    replace_name(s, p, "", |_| found = true);
+                    found
+                })
+            })
+            .collect();
+        for s in strings {
+            if !self.keep_network {
+                self.leaked_addresses(s, &mut out);
+            }
+            if !self.keep_paths {
+                self.leaked_parts(s, &mut out);
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Real addresses still in `s`. A trace exported before can hold our own
+    /// replacements, which are fine.
+    fn leaked_addresses(&self, s: &str, out: &mut Vec<String>) {
+        let mut at = 0;
+        while let Some(m) = IPV4.captures_at(s, at).and_then(|c| c.get(1)) {
+            at = m.end();
+            if self.v4.contains_key(m.as_str()) && !self.v4.values().any(|f| f == m.as_str()) {
+                out.push(m.as_str().to_owned());
+            }
+        }
+        for t in s.split(|c: char| !c.is_ascii_hexdigit() && c != ':') {
+            if t.parse().is_ok_and(|a: Ipv6Addr| self.v6.contains_key(&a)) {
+                out.push(t.to_owned());
+            }
+        }
+    }
+
+    /// File and folder names still in a home folder's or volume's path. Looks
+    /// for those paths anywhere, more simply than the scrubber does, so what
+    /// that didn't recognise shows up here.
+    fn leaked_parts(&self, s: &str, out: &mut Vec<String>) {
+        for (root, skip) in [("/Users/", 1), ("/Volumes/", 0), ("~/", 0)] {
+            for (i, _) in s.match_indices(root) {
+                let rest = &s[i + root.len()..];
+                // A string that is itself a path may contain spaces.
+                let path = if i == 0 {
+                    rest
+                } else {
+                    rest.split(|c: char| c.is_whitespace() || "\"':;,=|&<>()".contains(c))
+                        .next()
+                        .unwrap_or("")
+                };
+                if path.starts_with("Shared/") && skip == 1 {
+                    continue;
+                }
+                let tail: Vec<&str> = path.split('/').skip(skip).collect();
+                for (c, keep) in tail.iter().zip(kept_parts(&tail)) {
+                    if !keep && !PLACEHOLDER.is_match(c) {
+                        out.push((*c).to_owned());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Which parts of a path below a home folder aren't personal and stay.
+fn kept_parts(comps: &[&str]) -> Vec<bool> {
+    let mut out = Vec::with_capacity(comps.len());
+    // Index from which names are kept as they are.
+    let mut keep_from: Option<usize> = None;
+    let mut library_at: Option<usize> = None;
+    for (i, c) in comps.iter().enumerate() {
+        let keep = keep_from.is_some_and(|k| i >= k)
+            || c.is_empty()
+            || *c == "."
+            || *c == ".."
+            || (i == 0 && STANDARD_HOME_DIRS.contains(c))
+            || STANDARD_NAMES.contains(c)
+            || c.starts_with('.');
+        if keep_from.is_none() {
+            if i == 0 && *c == "Library" {
+                library_at = Some(0);
+                keep_from = Some(1);
+            } else if *c == "node_modules"
+                || (c.starts_with('.') && *c != "." && *c != ".." && *c != ".Trash")
+            {
+                keep_from = Some(i + 1);
+            }
+        }
+        // iCloud Drive and cloud-storage folders hold the user's own files.
+        if let Some(l) = library_at {
+            for pat in LIBRARY_CONTENT {
+                let end = l + pat.len();
+                if i == end
+                    && comps.len() > end
+                    && pat
+                        .iter()
+                        .zip(&comps[l + 1..=end])
+                        .all(|(p, c)| *p == "*" || p == c)
+                {
+                    keep_from = None;
+                    library_at = None;
+                }
+            }
+        }
+        out.push(keep);
+    }
+    out
+}
+
+/// Too short to replace wherever it stands as a word.
+fn is_short(name: &str) -> bool {
+    name.chars().count() < 3
+}
+
+/// Leakky's own fixed values (event types and the like), never anyone's name.
+/// Changing one would make the event unreadable.
+fn is_tag(key: &str, v: &Value) -> bool {
+    fn known<T: serde::de::DeserializeOwned>(v: &Value) -> bool {
+        serde_json::from_value::<T>(v.clone()).is_ok()
+    }
+    match key {
+        "type" | "kind" => v.is_string(),
+        "source" | "sensor" => known::<lk_schema::Source>(v),
+        "access" => known::<lk_schema::FileAccess>(v),
+        "proto" => known::<lk_schema::NetProto>(v),
+        "change" => known::<lk_schema::Change>(v),
+        "confidence" => known::<lk_schema::Confidence>(v),
+        _ => false,
     }
 }
 
@@ -676,7 +832,10 @@ fn collect_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
     match v {
         Value::String(s) => out.push(s),
         Value::Array(a) => a.iter().for_each(|x| collect_strings(x, out)),
-        Value::Object(o) => o.values().for_each(|x| collect_strings(x, out)),
+        Value::Object(o) => o
+            .iter()
+            .filter(|(k, x)| !is_tag(k, x))
+            .for_each(|(_, x)| collect_strings(x, out)),
         _ => {}
     }
 }
@@ -685,6 +844,37 @@ fn collect_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
 fn replace_word(s: &str, word: &str, with: &str, mut count: impl FnMut(usize)) -> String {
     let joins = |c: char| c.is_alphanumeric();
     replace_bounded(s, word, with, joins, joins, &mut count)
+}
+
+/// Replace a person's or Mac's name. A short one can also be a switch or part
+/// of an IP address, which stay as they are.
+fn replace_name(s: &str, name: &str, with: &str, mut count: impl FnMut(usize)) -> String {
+    if !is_short(name) {
+        return replace_word(s, name, with, count);
+    }
+    let mut keep: Vec<std::ops::Range<usize>> = vec![];
+    for (re, group) in [(&*SHORT_SWITCH, 1), (&*IPV4, 1), (&*IPV6_IN_TEXT, 2)] {
+        let mut at = 0;
+        while let Some(m) = re.captures_at(s, at).and_then(|c| c.get(group)) {
+            // From the end of the match itself: the space after it can start the next.
+            at = m.end();
+            if group == 1 || m.as_str().parse::<Ipv6Addr>().is_ok() {
+                keep.push(m.range());
+            }
+        }
+    }
+    keep.sort_by_key(|r| r.start);
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    for r in keep {
+        if r.start >= last {
+            out.push_str(&replace_word(&s[last..r.start], name, with, &mut count));
+            out.push_str(&s[r.clone()]);
+            last = r.end;
+        }
+    }
+    out.push_str(&replace_word(&s[last..], name, with, &mut count));
+    out
 }
 
 /// Replace a website name, also as the end of a longer name
@@ -829,10 +1019,14 @@ pub fn run(o: Options) -> Result<bool> {
     let id = Identity::local();
     let mut s = Scrubber::new(&id, o.keep_paths, o.keep_network);
     events.iter().for_each(|e| s.learn(e));
-    let mut out = Vec::with_capacity(events.len());
+    let mut scrubbed = Vec::with_capacity(events.len());
     for e in &events {
-        out.push(serde_json::to_string(&s.scrub(e)?)?);
+        scrubbed.push(s.scrub(e)?);
     }
+    let out = scrubbed
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()?;
 
     let what = s.text(&what);
     let mut kept = vec![];
@@ -884,19 +1078,10 @@ pub fn run(o: Options) -> Result<bool> {
     );
 
     // Final check: nothing known-private may survive.
-    let text = out.join("\n");
-    let leaks: Vec<String> = s
-        .private_strings(&id)
-        .into_iter()
-        .filter(|p| {
-            let mut found = false;
-            replace_word(&text, p, "", |_| found = true);
-            found
-        })
-        .collect();
+    let leaks = s.leaks(&id, &scrubbed);
     if leaks.is_empty() {
         eprintln!(
-            "check: no known user, Mac or website names left. This can't catch everything: commands are \
+            "check: no known names, addresses or personal file names left. This can't catch everything: commands are \
              exported as typed apart from what was recognised, and web address paths are kept. Read those before sharing."
         );
         Ok(true)
@@ -978,6 +1163,12 @@ mod tests {
             "--file=/Users/alice/Acme Corp/Merger Plan.docx",
             "cat '/Volumes/Acme Corp/Merger Plan.docx'",
             "/bin/cat clients/Acme/Merger.docx",
+            "open file:///Users/alice/clients/Acme/Merger.docx",
+            "file:///Volumes/Acme/Merger.docx",
+            "-I/Users/alice/clients/Acme Corp/include",
+            "cc -I/Users/alice/clients/Acme/include -L/Volumes/Acme/lib x.c",
+            "/System/Volumes/Data/Users/alice/Acme Corp/Merger Plan.docx",
+            "cat /System/Volumes/Data/Users/alice/clients/Acme/plan.key",
             "git clone git@github.com:Acme/Merger.git",
             "curl http://acme/x",
             "ping 2606:4700::6810:84e5",
@@ -1126,6 +1317,134 @@ mod tests {
         assert_eq!(out[1].process.args, ["ls", "malice", "dev-notes"]);
         assert_eq!((out[0].ts, out[1].ts), (EPOCH_MS, EPOCH_MS + 5_000));
         assert!(s.stats.tokens >= 2);
+    }
+
+    #[test]
+    fn short_names_are_hidden_too() {
+        let id = Identity {
+            users: vec!["al".into(), "c".into()],
+            full_names: vec!["Bo".into()],
+            machine_names: vec!["m1".into(), "李".into()],
+        };
+        let run = |id: &Identity, args: &[&str], keep: bool| {
+            let mut e = ev(1, "/bin/sh", args, open("/tmp/file"));
+            e.process.cwd = None;
+            let mut s = Scrubber::new(id, keep, keep);
+            s.learn(&e);
+            let out = s.scrub(&e).unwrap();
+            assert_eq!(s.leaks(id, std::slice::from_ref(&out)), [""; 0]);
+            // The check itself notices them.
+            (out.process.args.clone(), s.leaks(id, &[e]))
+        };
+        for keep in [false, true] {
+            let (got, before) = run(
+                &id,
+                &[
+                    "chown al:staff x",
+                    "by Bo on M1 (李), -u al",
+                    "--user=al",
+                    "backup-al.tar",
+                ],
+                keep,
+            );
+            assert_eq!(
+                got,
+                [
+                    "chown dev:staff x",
+                    "by Dev User on mac (mac), -u dev",
+                    "--user=dev",
+                    "backup-dev.tar"
+                ]
+            );
+            assert_eq!(before, ["Bo", "al", "m1", "李"]);
+        }
+        // Not names: switches, addresses, parts of words.
+        let id = Identity {
+            users: vec![
+                "c".into(),
+                "al".into(),
+                "x".into(),
+                "ed".into(),
+                "10".into(),
+            ],
+            ..Default::default()
+        };
+        for keep in [false, true] {
+            let same = ["-c", "ls -al -c", "chmod +x also", "fe80::ed", "127.0.0.10"];
+            let (got, before) = run(&id, &same, keep);
+            assert_eq!(got, same);
+            assert!(before.is_empty(), "no false alarm: {before:?}");
+        }
+    }
+
+    /// The final check is there for what the scrubber gets wrong, so it's
+    /// tried here on events that weren't scrubbed at all.
+    #[test]
+    fn final_check_finds_paths_and_addresses() {
+        let mut e = ev(
+            1,
+            "/bin/sh",
+            &[
+                "cat /Users/alice/clients/plan.txt; ping 203.0.113.5",
+                "x/Volumes/Backup/Diary.txt",
+                "ping 2606:4700::1111 && ls ~/node_modules/left-pad",
+                "/Users/alice/Library/Application Support/App",
+                "/Users/Shared/tool",
+            ],
+            open("/Users/alice/Acme Corp/x.key"),
+        );
+        e.process.cwd = None;
+        let leaks = |keep_paths, keep_net| {
+            let (out, s) = scrub_all(std::slice::from_ref(&e), keep_paths, keep_net);
+            assert_eq!(s.leaks(&id(), &out), [""; 0]);
+            // Exporting an export must not raise an alarm either.
+            let (again, s2) = scrub_all(&out, keep_paths, keep_net);
+            assert_eq!(s2.leaks(&id(), &again), [""; 0]);
+            s.leaks(&id(), std::slice::from_ref(&e))
+        };
+        let names = [
+            "Acme Corp",
+            "Backup",
+            "Diary.txt",
+            "alice",
+            "clients",
+            "plan.txt",
+            "x.key",
+        ];
+        let mut all = vec!["203.0.113.5", "2606:4700::1111"];
+        all.extend(names);
+        assert_eq!(leaks(false, false), all);
+        assert_eq!(leaks(false, true), names);
+        assert_eq!(leaks(true, true), ["alice"]);
+    }
+
+    /// A name that is also one of Leakky's own values must not break the event.
+    #[test]
+    fn names_never_change_event_types() {
+        for name in ["es", "net", "tcp", "connection"] {
+            let id = Identity {
+                users: vec![name.into()],
+                ..Default::default()
+            };
+            let e = ev(
+                1,
+                "/bin/sh",
+                &[&format!("hi {name}")],
+                EventKind::NetConnection {
+                    proto: NetProto::Tcp,
+                    local: None,
+                    remote: "203.0.113.5:443".into(),
+                    remote_host: None,
+                    state: None,
+                },
+            );
+            let mut s = Scrubber::new(&id, false, false);
+            s.learn(&e);
+            let out = s.scrub(&e).unwrap();
+            assert_eq!(out.process.args, ["hi dev"]);
+            assert!(matches!(out.kind, EventKind::NetConnection { .. }));
+            assert_eq!(s.leaks(&id, &[out]), [""; 0]);
+        }
     }
 
     #[test]

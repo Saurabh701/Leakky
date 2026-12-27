@@ -79,6 +79,37 @@
     press("#story .decide button", "Unmute");
     check("unmute brings it back", await until(() => count() === total), count());
 
+    // An alert can change tab while it's being read, e.g. when it happens again
+    const askApi = api;
+    await go(`#/alerts/${leak.id}`);
+    api = async (p) => {
+      const r = await askApi(p);
+      return p.startsWith("/api/alerts?") ? r.map((a) => (a.id === leak.id ? { ...a, status: "ack" } : a)) : r;
+    };
+    await refresh(true);
+    check("an open alert is followed to its new tab", state.alertTab === tabOf(state.data, leak.id) && text("#story .story-title") === alertTitle(leak), text("#story"));
+    api = askApi;
+    await refresh(true);
+
+    // Opening a page while a refresh is under way still loads its list
+    await go("#/home");
+    await until(() => !inflight);
+    state.apps = null;
+    let asked = false;
+    api = async (p) => {
+      if (p.startsWith("/api/summary")) {
+        asked = true;
+        await sleep(300);
+      }
+      return askApi(p);
+    };
+    const under = refresh();
+    await until(() => asked);
+    await go("#/apps");
+    check("a page opened during a refresh loads", await until(() => $$("#app-list a").length > 3), text("#app-list"));
+    await under;
+    api = askApi;
+
     // Apps and Activity
     await go("#/apps");
     check("Apps lists programs", await until(() => $$("#app-list a").length > 3), $$("#app-list a").length);

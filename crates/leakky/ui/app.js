@@ -1134,11 +1134,11 @@ let inflight = false;
 async function refresh(resetEvents) {
   if (inflight && !resetEvents) return;
   inflight = true;
+  const { page } = route();
   try {
     const health = await api("/api/health");
     if (!Object.keys(state.rules).length) state.rules = await api("/api/rules");
     const r = `range=${state.range}`;
-    const { page } = route();
     const [sum, tl, alerts, actors, kinds, notes, history, week, apps] = await Promise.all([
       api(`/api/summary?${r}`),
       api(`/api/timeline?${r}&buckets=60`),
@@ -1154,8 +1154,6 @@ async function refresh(resetEvents) {
     state.apps = apps;
     state.lastOk = Date.now();
     state.mode = health.mode;
-    const { id } = route();
-    const known = id == null || (state.data && tabOf(state.data, id));
     const rank = (s) => SEVS.length - SEVS.indexOf(s);
     state.data = {
       health, sum, tl, alerts, actors, kinds, notes, history, week,
@@ -1168,8 +1166,10 @@ async function refresh(resetEvents) {
     // Only now is it known which app comes first when none is in the address.
     const app = shownApp(state.data);
     if (state.appEvents.has(app)) await loadApp(app);
-    // A link can arrive before its alert does: show the tab it turned up in.
-    if (!known) state.alertTab = tabOf(state.data, id) || state.alertTab;
+    // The alert in the address may be new here, or have changed tab: follow
+    // it. Choosing a tab or answering the alert takes it out of the address.
+    const { id } = route();
+    if (id != null) state.alertTab = tabOf(state.data, id) || state.alertTab;
     signedOut(false);
     trackNew(state.data.attention);
     paint();
@@ -1188,6 +1188,9 @@ async function refresh(resetEvents) {
   } finally {
     inflight = false;
   }
+  // Apps or Activity was opened meanwhile: its list wasn't asked for.
+  const now = route().page;
+  if (now !== page && (now === "apps" || now === "activity")) await refresh();
 }
 
 /** Before the first answer there's nothing to draw a page from. */

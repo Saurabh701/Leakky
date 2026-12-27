@@ -84,15 +84,23 @@
     check("Apps lists programs", await until(() => $$("#app-list a").length > 3), $$("#app-list a").length);
     await go(`#/apps/${encodeURIComponent(leak.actor_key)}`);
     check("an app shows its alerts and activity", await until(() => $$("#app .tl button").length && $$("#app .items a").length), text("#app"));
-    // A later alert can raise the level of an event already listed
+    // A later alert can raise the level of an event already listed. The page
+    // must show it, also for the app picked for you when none is in the address.
     const plainApi = api;
-    api = async (p) => {
-      const r = await plainApi(p);
-      return p.startsWith("/api/events") ? r.map((e, i) => (i === r.length - 1 ? { ...e, severity: "critical", raised: true } : e)) : r;
-    };
-    await loadApp(leak.actor_key);
-    api = plainApi;
-    check("a raised level reaches the app's page", state.appEvents.get(leak.actor_key).some((e) => e.raised));
+    for (const at of [`#/apps/${encodeURIComponent(leak.actor_key)}`, "#/apps"]) {
+      await go(at);
+      await until(() => $$("#app .tl button").length);
+      const before = $("app").innerHTML;
+      api = async (p) => {
+        const r = await plainApi(p);
+        return p.startsWith("/api/events") ? r.map((e) => ({ ...e, severity: e.severity === "critical" ? "low" : "critical" })) : r;
+      };
+      await refresh(true);
+      check(`a changed level shows at ${at.slice(0, 7)}${at.length > 7 ? "…" : ""}`, $("app").innerHTML !== before, before.length);
+      api = plainApi;
+      await refresh(true);
+    }
+    await go(`#/apps/${encodeURIComponent(leak.actor_key)}`);
     press("#app button", "See every detail");
     check("the full log opens filtered to it", await until(() => route().page === "activity" && $("raw-fold").open && $("f-actor").value === leak.actor_key && $$("#events tr").length), location.hash);
     check("Activity groups by day", await until(() => $$("#timeline section h2").length), text("#timeline"));

@@ -137,7 +137,13 @@ impl Sensor for EsloggerSensor {
                     Ok(status) => format!("eslogger exited: {status}"),
                     Err(e) => format!("eslogger failed: {e:#}"),
                 };
-                tracing::warn!("{detail}; restarting in {backoff:?}");
+                // Waiting for the user to switch on Full Disk Access: notice soon.
+                let wait = if has_full_disk_access() {
+                    backoff
+                } else {
+                    backoff.min(Duration::from_secs(5))
+                };
+                tracing::warn!("{detail}; restarting in {wait:?}");
                 if tx
                     .send(crate::health_event(Source::Es, "restarting", &detail))
                     .await
@@ -145,12 +151,6 @@ impl Sensor for EsloggerSensor {
                 {
                     return Ok(());
                 }
-                // Waiting for the user to switch on Full Disk Access: notice soon.
-                let wait = if has_full_disk_access() {
-                    backoff
-                } else {
-                    backoff.min(Duration::from_secs(5))
-                };
                 tokio::time::sleep(wait).await;
                 // A run that lasted a while resets the backoff.
                 backoff = if started.elapsed() > Duration::from_secs(300) {

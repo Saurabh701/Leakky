@@ -22,6 +22,14 @@ function appList(d) {
   return [...by.values()].sort((x, y) => rank(y) - rank(x) || y.open - x.open || ((y.info && y.info.findings) || 0) - ((x.info && x.info.findings) || 0));
 }
 
+/** The app on show: the one in the address, or the first beside the list. */
+function shownApp(d, list) {
+  const { page, key } = route();
+  if (page !== "apps" || key != null) return key;
+  const first = WIDE.matches && d && state.apps ? (list || appList(d))[0] : null;
+  return first ? first.key : null;
+}
+
 const toCheck = (n) => (n ? `${n} to check` : "Nothing to check");
 
 function appDetail(e, d) {
@@ -69,7 +77,7 @@ function renderApps(d) {
     return;
   }
   const list = appList(d);
-  const chosen = key != null ? list.find((e) => e.key === key) : WIDE.matches ? list[0] : null;
+  const chosen = list.find((e) => e.key === shownApp(d, list));
   $("page-apps").classList.toggle("reading", key != null);
   swap($("app-list"), ...(list.length
     ? list.map((e) => {

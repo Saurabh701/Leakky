@@ -73,7 +73,10 @@ if [ "$mode" = --uninstall ]; then
 fi
 
 # Could another program swap what root is about to run?
-bad=$(macos/pkg/scripts/unsafe-folder / /usr /usr/local /usr/local/libexec /usr/local/libexec/leakky)
+if ! bad=$(macos/pkg/scripts/unsafe-folder); then
+  echo "Not installed: couldn't check who can change Leakky's folders" >&2
+  exit 1
+fi
 if [ -n "$bad" ]; then
   echo "Not installed: programs other than root can change $bad, so one could replace Leakky and get root."
   echo "To fix it: sudo chown root:wheel $bad && sudo chmod go-w $bad"
@@ -142,6 +145,8 @@ sudo install -d -o root -g wheel -m 755 "$BIN_DIR"
 # grant to this exact build, so every new build needs it switched on again.
 work=$(mktemp -d)
 signed=$work/leakky
+# Also when a step fails. Only the files made here, then the empty folder.
+trap 'rm -f "$work/leakky" "$work/rules.yaml"; rmdir "$work"' EXIT
 install -m 755 target/release/leakky "$signed"
 macos/sign-monitor.sh "$signed"
 if ! sudo cmp -s "$signed" "$BIN"; then
@@ -149,8 +154,16 @@ if ! sudo cmp -s "$signed" "$BIN"; then
   sudo mv -f "$BIN.new" "$BIN"
   BIN_CHANGED=1
 fi
-[ -d /usr/local/bin ] || sudo install -d -o root -g wheel -m 755 /usr/local/bin
-sudo ln -sfn "$BIN" /usr/local/bin/leakky
+# The `leakky` Terminal command, unless something else has that name. Not in a
+# folder other programs can change (some old Homebrew setups): people run it
+# with sudo, so a swapped link would get root. Keep in step with postinstall.
+if ! bad=$(macos/pkg/scripts/unsafe-folder /usr/local/bin) || [ -n "$bad" ]; then
+  if [ -L /usr/local/bin/leakky ]; then sudo rm -f /usr/local/bin/leakky; fi
+  echo "Other programs can change /usr/local/bin, so there is no short command. Use: sudo $BIN"
+elif [ -L /usr/local/bin/leakky ] || [ ! -e /usr/local/bin/leakky ]; then
+  [ -d /usr/local/bin ] || sudo install -d -o root -g wheel -m 755 /usr/local/bin
+  sudo ln -sfn "$BIN" /usr/local/bin/leakky
+fi # end of the command
 
 ensure_dash_user
 # root:_leakky 0750: the dashboard may enter to read the database; every
@@ -162,8 +175,6 @@ for f in rules/*.yaml; do
   awk -f rules/strip-tests.awk "$f" >"$work/rules.yaml"
   sudo install -o root -g wheel -m 644 "$work/rules.yaml" "$DATA/rules/$(basename "$f")"
 done
-rm "$signed" "$work/rules.yaml"
-rmdir "$work"
 # Rule files deleted from the checkout go away from the install too.
 for f in $(sudo find "$DATA/rules" -maxdepth 1 -name '*.yaml' -exec basename {} \;); do
   [ -f "rules/$f" ] || sudo rm -f "$DATA/rules/$f"
@@ -217,7 +228,7 @@ if sudo grep -qi "not.permitted" "$LOGS/leakky.log" 2>/dev/null; then
 fi
 sudo touch "$DATA/.fda-ok"
 echo "Leakky is running in the background and starts at every boot."
-echo "  Dashboard: sudo leakky ui     (sign-in lasts 7 days, or until a restart)"
+echo "  Dashboard: sudo $BIN ui     (sign-in lasts 7 days, or until a restart)"
 echo "  Log:       sudo tail -f $LOGS/leakky.log"
 echo "  Stop:      ./install.sh --uninstall"
-sudo /usr/local/bin/leakky ui || echo "(the dashboard needs a few more seconds; run: sudo leakky ui)"
+sudo "$BIN" ui || echo "(the dashboard needs a few more seconds; run: sudo $BIN ui)"

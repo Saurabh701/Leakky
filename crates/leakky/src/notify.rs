@@ -55,6 +55,9 @@ pub struct Notifier {
     held_worst: Severity,
     /// (program, decoy) pairs already notified about.
     decoys: HashSet<(String, String)>,
+    /// Those of them only counted in `held`: notified about if it happens
+    /// again after the summary.
+    held_decoys: Vec<(String, String)>,
 }
 
 /// The program, in words people recognise (short version of the
@@ -119,6 +122,7 @@ impl Notifier {
             held: 0,
             held_worst: Severity::Info,
             decoys: HashSet::new(),
+            held_decoys: vec![],
         }
     }
 
@@ -177,6 +181,9 @@ impl Notifier {
         };
         if !at_screen || !room {
             self.held += 1;
+            if let Some(d) = decoy.filter(|_| self.held_decoys.len() < 10_000) {
+                self.held_decoys.push((program, d.to_owned()));
+            }
             self.held_worst = self.held_worst.max(f.severity);
             tracing::info!(
                 rule = %f.rule_id,
@@ -212,6 +219,9 @@ impl Notifier {
             return None;
         }
         let n = std::mem::take(&mut self.held);
+        for d in self.held_decoys.drain(..) {
+            self.decoys.remove(&d);
+        }
         let worst = std::mem::replace(&mut self.held_worst, Severity::Info);
         self.sent.push_back(now);
         Some(Note {
@@ -517,6 +527,27 @@ mod tests {
         assert!(shows("late", Some("/a"), WINDOW_MS + 7), "room again");
         let s = n.flush(WINDOW_MS + 8, true).unwrap();
         assert_eq!(s.subtitle, "46 more serious alerts need a look");
+    }
+
+    #[test]
+    fn a_held_decoy_notifies_again_after_the_summary() {
+        let mut n = Notifier::new(Some(Severity::Critical));
+        let (e, f) = (explain(), f(Severity::Critical));
+        let open = |n: &mut Notifier, decoy, now| {
+            n.on_finding(&f, &rec(false, false), Some(decoy), &e, now, true)
+                .is_some()
+        };
+        for d in ["/a", "/b", "/c"] {
+            assert!(open(&mut n, d, 0));
+        }
+        for i in 1..100 {
+            assert!(!open(&mut n, "/d", i), "over the limit");
+        }
+        let s = n.flush(WINDOW_MS, true).unwrap();
+        assert_eq!(s.subtitle, "1 more serious alert needs a look");
+        assert!(open(&mut n, "/d", WINDOW_MS + 1), "never shown by itself");
+        assert!(!open(&mut n, "/d", WINDOW_MS + 2));
+        assert!(!open(&mut n, "/a", WINDOW_MS + 3), "this one was shown");
     }
 
     #[test]

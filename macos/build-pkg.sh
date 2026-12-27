@@ -21,7 +21,9 @@ wait "$swift"
 # the permissions of a shared one such as /Library or /Applications.
 install -m 755 target/release/leakky macos/pkg/monitor/start-monitor.sh macos/pkg/monitor/uninstall.sh "$work/monitor/"
 install -m 644 launchd/dev.leakky.daemon.plist "$work/monitor/"
-install -m 644 rules/*.yaml "$work/monitor/rules/"
+install -m 644 rules/actors.yaml "$work/monitor/rules/"
+awk -f rules/strip-tests.awk rules/default.yaml >"$work/monitor/rules/default.yaml"
+chmod 644 "$work/monitor/rules/default.yaml"
 pkgbuild --quiet --root "$work/monitor" --install-location /usr/local/libexec/leakky \
   --ownership recommended --scripts macos/pkg/scripts \
   --identifier dev.leakky.monitor --version "$version" "$work/parts/monitor.pkg"

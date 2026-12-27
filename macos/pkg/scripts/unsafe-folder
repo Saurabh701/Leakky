@@ -1,0 +1,14 @@
+#!/bin/bash -p
+# Print the first of the given folders that someone other than root could
+# change or swap. Root runs Leakky from inside them, so such a folder would let
+# any program on the Mac replace Leakky and get root. Folders that don't exist
+# yet are fine: the installer creates them for root only.
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+for d in "$@"; do
+  if [ ! -e "$d" ] && [ ! -L "$d" ]; then continue; fi
+  if [ -L "$d" ] || [ "$(stat -f %u "$d")" != 0 ] || (( 0$(stat -f %Lp "$d") & 022 )); then
+    echo "$d"
+    exit 0
+  fi
+done

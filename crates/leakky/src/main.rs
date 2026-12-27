@@ -215,7 +215,17 @@ fn rules_check(cli_rules: Option<&std::path::Path>) -> Result<bool> {
     if !untested.is_empty() {
         println!("  note: no tests for {}", untested.join(", "));
     }
-    let coverage = cfg.rules.coverage_problems();
+    // The rules Leakky ships leave their tests out; a checkout has them.
+    let shipped = cfg
+        .dir
+        .as_deref()
+        .is_none_or(|d| d == std::path::Path::new(config::INSTALLED_RULES_DIR));
+    let coverage = if shipped {
+        println!("  Leakky's own tests are in its source code: run this there to use them");
+        vec![]
+    } else {
+        cfg.rules.coverage_problems()
+    };
     for c in &coverage {
         println!("  POLICY {c}");
     }

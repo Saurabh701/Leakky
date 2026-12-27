@@ -72,6 +72,14 @@ if [ "$mode" = --uninstall ]; then
   exit 0
 fi
 
+# Could another program swap what root is about to run?
+bad=$(macos/pkg/scripts/unsafe-folder / /usr /usr/local /usr/local/libexec /usr/local/libexec/leakky)
+if [ -n "$bad" ]; then
+  echo "Not installed: programs other than root can change $bad, so one could replace Leakky and get root."
+  echo "To fix it: sudo chown root:wheel $bad && sudo chmod go-w $bad"
+  exit 1
+fi
+
 [ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env"
 echo "Building…"
 # --locked: build exactly the dependency versions in Cargo.lock (reviewed),

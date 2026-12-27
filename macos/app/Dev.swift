@@ -102,6 +102,8 @@ enum DevHooks {
         check("no Terminal instructions in the app", await js("return $('signin').textContent.includes('sudo')") as? Bool == false)
         let nonce = (link.fragment ?? "").replacingOccurrences(of: "nonce=", with: "")
         check("sign-in works", await js("return await appSignIn('\(nonce)')") as? Bool == true)
+        let kept = await js("return [localStorage.getItem('lk.session'), (sessionStorage.getItem('lk.session') || '').length].join()")
+        check("the sign-in is never saved in a file", kept as? String == ",64", kept as Any)
         check("a used link doesn't work twice", await js("return await signInWith('\(nonce)')") as? Bool == false)
         await sleep(0.5)
         app.check()

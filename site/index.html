@@ -15,7 +15,6 @@
 <body>
 <svg class="sprite" aria-hidden="true">
   <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.400 9.400 8 11 4.600-1.600 8-6 8-11V5z"/></symbol>
-  <symbol id="i-apple" viewBox="0 0 24 24"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.960-1.040-2.040.027-3.910 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.090 1.013 1.454 2.208 3.090 3.792 3.039 1.520-.065 2.090-.987 3.935-.987 1.831 0 2.350.987 3.960.948 1.637-.026 2.676-1.480 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.220-4.857-.026-3.040 2.480-4.494 2.597-4.559-1.429-2.090-3.623-2.324-4.390-2.376-2-.156-3.675 1.090-4.610 1.090zM15.530 3.830c.843-1.012 1.400-2.427 1.245-3.830-1.207.052-2.662.805-3.532 1.818-.780.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></symbol>
   <symbol id="i-github" viewBox="0 0 24 24"><path d="M12 .297c-6.630 0-12 5.373-12 12 0 5.303 3.438 9.800 8.205 11.385.600.113.820-.258.820-.577 0-.285-.010-1.040-.015-2.040-3.338.724-4.042-1.610-4.042-1.610C4.422 18.070 3.633 17.700 3.633 17.700c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.070 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.760-1.605-2.665-.300-5.466-1.332-5.466-5.930 0-1.310.465-2.380 1.235-3.220-.135-.303-.540-1.523.105-3.176 0 0 1.005-.322 3.300 1.230.960-.267 1.980-.399 3-.405 1.020.006 2.040.138 3 .405 2.280-1.552 3.285-1.230 3.285-1.230.645 1.653.240 2.873.120 3.176.765.840 1.230 1.910 1.230 3.220 0 4.610-2.805 5.625-5.475 5.920.420.360.810 1.096.810 2.220 0 1.606-.015 2.896-.015 3.286 0 .315.210.690.825.570C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></symbol>
   <symbol id="i-addon" viewBox="0 0 24 24"><path d="M4 8h5a2.3 2.3 0 1 1 4 0h5v4.5a2.3 2.3 0 1 0 0 4V20H4z"/></symbol>
   <symbol id="i-key" viewBox="0 0 24 24"><path d="M8 9.5a4 4 0 1 0 0 8 4 4 0 0 0 0-8M11 10.7 19 4M16 6.5l2.5 3M13.5 8.6l1.8 2.2"/></symbol>
@@ -44,7 +43,7 @@
     <h1>See which apps touch your passwords and keys</h1>
     <p class="lead">Leakky tells you when a program reads something private or sends it away. What Leakky records never leaves your Mac.</p>
     <p class="actions">
-      <a class="btn" href="https://github.com/Saurabh701/Leakky/releases/latest/download/Leakky.dmg"><svg class="solid" aria-hidden="true"><use href="#i-apple"/></svg>Download for Mac</a>
+      <a class="btn" href="https://github.com/Saurabh701/Leakky/releases/latest/download/Leakky.dmg"><svg class="line" aria-hidden="true"><use href="#i-down"/></svg>Download for Mac</a>
       <a class="btn ghost" href="https://github.com/Saurabh701/Leakky"><svg class="solid" aria-hidden="true"><use href="#i-github"/></svg>GitHub</a>
     </p>
     <p class="small">Free · macOS 13 or later · Apple silicon</p>
@@ -98,7 +97,7 @@
     <li><span class="node"><svg class="line" aria-hidden="true"><use href="#i-user"/></svg></span><div><h3>3. Sign in</h3><p>With your Mac password</p></div></li>
     <li><span class="node"><svg class="line" aria-hidden="true"><use href="#i-disk"/></svg></span><div><h3>4. Turn on Full Disk Access</h3><p>Leakky shows you how</p></div></li>
   </ol>
-  <p class="actions"><a class="btn" href="https://github.com/Saurabh701/Leakky/releases/latest/download/Leakky.dmg"><svg class="solid" aria-hidden="true"><use href="#i-apple"/></svg>Download for Mac</a></p>
+  <p class="actions"><a class="btn" href="https://github.com/Saurabh701/Leakky/releases/latest/download/Leakky.dmg"><svg class="line" aria-hidden="true"><use href="#i-down"/></svg>Download for Mac</a></p>
 </section>
 
 <section class="band" id="allow">
@@ -130,6 +129,7 @@ cd Leakky
   <h2>Questions</h2>
   <div class="faq">
     <details open><summary>Does it stop attacks?</summary><p>No. It only tells you, and it won't catch everything. It's an early version that hasn't been independently audited.</p></details>
+    <details><summary>What does it look at?</summary><p>Which files programs open, the commands they run and where they connect. It reads website names from your network traffic, but not what you send or receive. All of it stays on your Mac.</p></details>
     <details><summary>Why does it need so much access?</summary><p>macOS only shows what other programs do to an administrator with Full Disk Access.</p></details>
     <details><summary>Will it slow my Mac down?</summary><p>It used about 45 MB of memory on an 8 GB MacBook, and 3 to 26% of one processor core.</p></details>
     <details><summary>How do I update or remove it?</summary><p>To update, install the new version, then switch Full Disk Access off and on. To remove it, choose <b>Uninstall Leakky…</b> in its menu.</p></details>

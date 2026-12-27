@@ -349,12 +349,17 @@ class NeedsFreshSignin extends Error {}
 
 /* The session id lives in localStorage (per origin, port included) and goes
  * in a header. Not a cookie: browsers send 127.0.0.1 cookies to every port,
- * so another local program listening on some other port could collect it. */
+ * so another local program listening on some other port could collect it.
+ *
+ * localStorage is a file that any program running as you can read. The Mac app
+ * uses sessionStorage, which WebKit keeps in memory only: you sign in again
+ * after quitting the app. */
 const SESSION_KEY = "lk.session";
-let memSession = null; // if localStorage is unavailable
+let memSession = null; // if storage is unavailable
+const sessionStore = () => (APP ? sessionStorage : localStorage);
 function sessionId() {
   try {
-    return localStorage.getItem(SESSION_KEY) || memSession;
+    return sessionStore().getItem(SESSION_KEY) || memSession;
   } catch (_) {
     return memSession;
   }
@@ -362,8 +367,9 @@ function sessionId() {
 function setSession(id) {
   memSession = id;
   try {
-    if (id) localStorage.setItem(SESSION_KEY, id);
-    else localStorage.removeItem(SESSION_KEY);
+    if (id) sessionStore().setItem(SESSION_KEY, id);
+    else sessionStore().removeItem(SESSION_KEY);
+    if (APP) localStorage.removeItem(SESSION_KEY); // saved by version 0.1.0
   } catch (_) {
     /* in-memory only */
   }
@@ -1290,7 +1296,7 @@ function wire() {
   $("more").addEventListener("click", loadOlder);
   $("help-btn").addEventListener("click", openHelp);
   if (APP) {
-    $("signin-how").replaceChildren("Enter your Mac password to see your alerts. You do this again after each restart, and at least every 7 days.");
+    $("signin-how").replaceChildren("Enter your Mac password to see your alerts. You do this again after quitting Leakky or restarting, and at least every 7 days.");
     $("signin-why").replaceChildren("The password goes to macOS, not to Leakky. It stops other programs on this Mac from signing in and hiding alerts.");
     $("signin").append(h("p", {}, appButton("Sign in…", "sign-in", true)));
   }

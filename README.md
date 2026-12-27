@@ -73,7 +73,8 @@ In the dashboard the same alert reads:
 >
 > **Did you expect this?** `Yes, I expected it` · `It's normal for evil-pub.helpful-theme…` · `No / not sure`
 
-Secrets that appear in command lines are replaced with `[REDACTED]` before anything is stored.
+Passwords and tokens in command lines are replaced with `[REDACTED]` before anything is stored.
+Leakky knows the common ways of typing them, not every one.
 
 ## What it looks for
 
@@ -136,8 +137,8 @@ macos/build-pkg.sh      # prints where it put Leakky-<version>.pkg; open that fi
 4. **Allow** notifications from Leakky when macOS asks. Clicking one then opens that alert. If you
    don't, alerts still appear, but under Script Editor's name, and a click opens that instead.
 
-You sign in again after each restart, and at least every 7 days. Until you do, the menu bar says
-"Sign in to see alerts"; the monitoring and the desktop notifications work without it. To remove
+You sign in again after quitting the app, after each restart, and at least every 7 days. Until you
+do, the menu bar says "Sign in to see alerts"; the monitoring and the desktop notifications work without it. To remove
 everything, use **Leakky → Uninstall Leakky…**; your alerts are kept unless you tick the box.
 
 ### Without installing
@@ -233,6 +234,18 @@ You shouldn't trust it blindly, and that's a fair concern. Here's what you can c
 The controls are described [below](#how-leakky-protects-itself). They have **not** been
 independently audited. Reviews and attempts to break it are welcome; see [`SECURITY.md`](SECURITY.md).
 
+**The installer says Leakky can't be installed safely. What now?**
+Leakky runs as root from `/usr/local/libexec/leakky`. If one of the folders on the way belongs to
+your own account (some old Homebrew setups do this), any program you run could swap Leakky for
+something else and get root, so it won't install there. Give the folder named in the message back to
+the system, then install again. For `/usr/local`:
+
+```sh
+sudo chown root:wheel /usr/local && sudo chmod go-w /usr/local
+```
+
+If the message names a link, check where it leads before you change anything.
+
 **Does it watch every app on my Mac?**
 The sensors see activity system-wide. By default Leakky keeps what's done by the user at the
 screen and by system processes (`--all-users` adds other people's). The rules focus on what matters for
@@ -311,15 +324,17 @@ much as what it detects. These are the controls it has (described, not audited):
   by asking the daemon, which re-checks every request.
 - 🔑 **A new sign-in takes your password.** The one-time link comes over a root-only local socket.
   Leakky checks that the program on the dashboard port really is its own dashboard. Sessions
-  aren't cookies and last 7 days; muting needs a sign-in from the last 15 minutes.
+  aren't cookies and last 7 days; muting needs a sign-in from the last 15 minutes. The Mac app keeps
+  yours in memory only. If you use `sudo leakky ui`, your browser saves it in a file: a program
+  running as you could copy it to read and dismiss alerts, but not to mute them after those 15 minutes.
 - 🧾 **Changes leave a trace.** A log that Leakky never edits or deletes (enforced in the database,
   though root could still alter it) records every dismiss and mute. Mutes expire,
   gaps in monitoring are reported at the next start, and changes to Leakky's own files raise an alert.
 - 🫥 **Harder to blind.** Each sensor sends health heartbeats, and large numbers of dropped events are detected.
   Memory and disk use are bounded, and it handles hostile input such as FIFOs, huge files,
   iCloud placeholders and odd process names.
-- 🤐 **Private by default.** The database is root-only, and token-shaped secrets in command lines are
-  redacted before storage. It records *which* files programs open, never what's in them; the only
+- 🤐 **Private by default.** The database is root-only, and common forms of passwords and tokens in
+  command lines are redacted before storage. It records *which* files programs open, never what's in them; the only
   files it reads itself are its inputs (extension manifests, MCP configs, launch items, permission
   settings). To name network destinations it reads two things locally: DNS answers and the
   website name at the start of secure connections. Those names stay in memory; a name is saved

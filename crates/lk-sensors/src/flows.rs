@@ -145,6 +145,9 @@ struct Flow {
     first_seq: Option<u32>,
     answered: bool,
     told: Option<i64>,
+    /// Same addresses and ports as one we still remember: a new connection
+    /// all the same.
+    again: bool,
     closed: Option<i64>,
     bytes: Option<u32>,
 }
@@ -176,11 +179,10 @@ impl Flows {
         }
         let key = (local, remote);
         if p.out && p.syn && !p.ack {
-            let again = self
-                .map
-                .get(&key)
-                .is_some_and(|f| f.closed.is_none() && f.first_seq == p.seq);
-            if !again && self.map.len() < MAX {
+            let old = self.map.get(&key);
+            let resent = old.is_some_and(|f| f.closed.is_none() && f.first_seq == p.seq);
+            let again = old.is_some_and(|f| f.told.is_some() || f.again);
+            if !resent && self.map.len() < MAX {
                 self.map.insert(
                     key,
                     Flow {
@@ -189,6 +191,7 @@ impl Flows {
                         first_seq: p.seq,
                         answered: false,
                         told: None,
+                        again,
                         closed: None,
                         bytes: None,
                     },
@@ -236,7 +239,7 @@ impl Flows {
                     remote: remote.clone(),
                 };
                 f.told = Some(now);
-                if shared.first(&conn, now) {
+                if shared.first(&conn, now) || f.again {
                     out.push(Seen::Connection { conn, ts: f.opened });
                 }
                 return true;
@@ -248,6 +251,14 @@ impl Flows {
                 return true;
             }
             let pid = f.pid.unwrap_or_default();
+            // Long closed, so lsof can't list it any more: the next one with
+            // the same addresses and ports is news.
+            shared.reported.remove(&Conn {
+                pid,
+                proto: "tcp",
+                local: local.clone(),
+                remote: remote.clone(),
+            });
             let counted = shared.sent_since(pid, f.opened);
             if let (false, Some(b @ 1..)) = (counted, f.bytes) {
                 out.push(Seen::Sent {
@@ -330,6 +341,46 @@ mod tests {
         let (mut f, mut s) = (short(), Shared::default());
         s.first(&conn(), 1100);
         assert!(f.due(2000, &mut s).is_empty());
+    }
+
+    #[test]
+    fn the_same_ports_again_are_a_new_connection() {
+        let count = |v: Vec<Seen>| {
+            v.iter()
+                .filter(|s| matches!(s, Seen::Connection { .. }))
+                .count()
+        };
+        // 2.5 s: the first is remembered until 1020 + NETTOP_MS. 5 s: it isn't.
+        for second in [2500, 5000] {
+            let (mut f, mut s) = (short(), Shared::default());
+            assert_eq!(count(f.due(2000, &mut s)), 1);
+            if second > 4000 {
+                f.due(4000, &mut s);
+            }
+            f.packet(&OPEN.replace("4294967290", "7"), second);
+            f.packet(ANSWER, second + 10);
+            assert_eq!(count(f.due(second + HOLD_MS, &mut s)), 1, "{second}");
+        }
+        // The same opening packet sent again is still one connection
+        let (mut f, mut s) = (Flows::default(), Shared::default());
+        f.packet(OPEN, 1000);
+        f.packet(OPEN, 1500);
+        f.packet(ANSWER, 1510);
+        assert_eq!(count(f.due(2100, &mut s)), 1);
+    }
+
+    #[test]
+    fn size_is_known_when_the_server_closes_first() {
+        let (mut f, mut s) = (Flows::default(), Shared::default());
+        f.packet(OPEN, 1000);
+        f.packet(ANSWER, 1010);
+        f.packet(&ANSWER.replace("[S.E]", "[F.]"), 1015);
+        f.packet(CLOSE, 1020);
+        f.due(2000, &mut s);
+        assert!(matches!(
+            f.due(3600, &mut s)[..],
+            [Seen::Sent { bytes: 3400, .. }]
+        ));
     }
 
     #[test]

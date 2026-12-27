@@ -776,6 +776,12 @@ mod tests {
             ],
             "both reads have an upload by the same program",
         );
+        // nettop's sizes carry the time of its report, up to 2 s after the
+        // upload: later than the next read, but still the first one's.
+        one(
+            vec![read(0, "id_a"), conn(100), read(1200, "id_b"), sent(2000)],
+            "size measured after b was read",
+        );
         // A read whose alert is out must not take the next one's place.
         let out = run(
             vec![

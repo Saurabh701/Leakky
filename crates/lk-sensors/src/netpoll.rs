@@ -206,6 +206,7 @@ async fn lsof_loop(
     let mut failed_polls = 0u32;
     loop {
         tick.tick().await;
+        shared.lock().unwrap().forget(now_ms());
         if last_beat.elapsed() >= crate::HEARTBEAT {
             last_beat = std::time::Instant::now();
             let problem = nettop.lock().unwrap().clone();

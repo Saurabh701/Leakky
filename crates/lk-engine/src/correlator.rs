@@ -121,8 +121,10 @@ pub struct Correlator {
 /// may still be reported for it.
 fn arm(latest: &mut Option<Trigger>, before: &mut Option<Trigger>, t: Trigger) {
     if let Some(old) = latest.replace(t) {
-        let reported = old.fired.iter().any(|f| *f != "LK-SEQ-002");
-        if !reported && (before.is_none() || old.new_endpoint.is_some()) {
+        let reported = |t: &Trigger| t.fired.iter().any(|f| *f != "LK-SEQ-002");
+        // One that was reported already has no more use for its place.
+        let free = before.as_ref().is_none_or(reported);
+        if !reported(&old) && (free || old.new_endpoint.is_some()) {
             *before = Some(old);
         }
     }
@@ -458,7 +460,8 @@ impl Correlator {
                         if ev.ts < since {
                             t.bytes_out += bytes_out;
                         }
-                        if t.endpoint_pid == pid && !theirs {
+                        // Sent before the latest read, it can only be this one's.
+                        if t.endpoint_pid == pid && (!theirs || ev.ts < since) {
                             t.endpoint_bytes += bytes_out;
                         }
                     }
@@ -762,6 +765,32 @@ mod tests {
             vec![read(0, "id_a"), conn(100), read(1200, "id_b"), sent(120)],
             "b before the size was reported",
         );
+        // The same program uploads after each read; the first size comes last.
+        one(
+            vec![
+                read(0, "id_a"),
+                conn(100),
+                read(1200, "id_b"),
+                conn(1300),
+                sent(120),
+            ],
+            "both reads have an upload by the same program",
+        );
+        // A read whose alert is out must not take the next one's place.
+        let out = run(
+            vec![
+                read(0, "id_a"),
+                conn(100),
+                read(1200, "id_b"),
+                sent(120),
+                read(2000, "id_c"),
+                conn(1300),
+                sent(1320),
+            ],
+            "credential-access",
+        );
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[1].detail.contains("id_b"), "{}", out[1].detail);
         let kc = run(vec![read(0, "a"), read(200, "b"), conn(100)], "keychain");
         assert_eq!(kc.len(), 1, "{kc:?}");
         // The connection was over before anything was read

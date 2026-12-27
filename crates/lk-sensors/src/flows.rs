@@ -68,7 +68,8 @@ impl Shared {
         self.sent.get(&pid).is_some_and(|s| *s >= t)
     }
 
-    fn forget(&mut self, now: i64) {
+    /// Called by the lsof check, which runs even when tcpdump can't.
+    pub fn forget(&mut self, now: i64) {
         self.reported.retain(|_, t| now - *t < FORGET_MS);
         self.sent.retain(|_, t| now - *t < FORGET_MS);
     }
@@ -258,7 +259,6 @@ impl Flows {
             false
         });
         self.unnamed += unnamed;
-        shared.forget(now);
         out
     }
 }
@@ -330,6 +330,17 @@ mod tests {
         let (mut f, mut s) = (short(), Shared::default());
         s.first(&conn(), 1100);
         assert!(f.due(2000, &mut s).is_empty());
+    }
+
+    #[test]
+    fn what_was_reported_is_forgotten_after_a_while() {
+        let mut s = Shared::default();
+        assert!(s.first(&conn(), 0));
+        s.nettop(77, 0);
+        s.forget(FORGET_MS - 1);
+        assert!(!s.first(&conn(), 0));
+        s.forget(FORGET_MS);
+        assert!(s.reported.is_empty() && s.sent.is_empty());
     }
 
     #[test]

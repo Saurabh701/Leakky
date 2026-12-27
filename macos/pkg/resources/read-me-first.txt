@@ -1,0 +1,14 @@
+Installing Leakky
+
+1. Open "Install Leakky.pkg".
+
+2. macOS will say it can't check the installer. That's because Leakky isn't
+   signed with a paid Apple developer account. Choose Done, not Move to Trash.
+
+3. Open System Settings > Privacy & Security, scroll down to the message about
+   "Install Leakky.pkg", and choose Open Anyway.
+
+4. Go through the installer. Leakky opens at the end and shows you what's left.
+
+Only do this if you downloaded Leakky from github.com/Saurabh701/Leakky or
+from the website that its GitHub page links to.

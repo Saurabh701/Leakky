@@ -1,0 +1,44 @@
+# Push a tag such as v0.1.0 to build the download and publish it as a release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write # to create the release
+    steps:
+      # Pinned to a commit (actions/checkout v7.0.1), not a movable tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: The tag matches the version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Test
+        run: |
+          cargo test --locked
+          cargo run --locked -q -p leakky -- rules check
+      - name: Build
+        run: |
+          dmg=$(macos/build-dmg.sh)
+          mkdir out
+          cp "$dmg" out/Leakky.dmg
+          cd out && shasum -a 256 Leakky.dmg > Leakky.dmg.sha256
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" out/Leakky.dmg out/Leakky.dmg.sha256 --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "Leakky ${GITHUB_REF_NAME#v}" --generate-notes \
+            --notes "For Macs with Apple silicon, macOS 13 or later. The installer isn't signed, so macOS blocks it until you allow it: see \"Read me first\" in the download."

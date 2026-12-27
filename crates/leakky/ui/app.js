@@ -1167,7 +1167,7 @@ async function refresh(resetEvents) {
     };
     // Only now is it known which app comes first when none is in the address.
     const app = shownApp(state.data);
-    if (page === "apps" && state.appEvents.has(app)) await loadApp(app);
+    if (state.appEvents.has(app)) await loadApp(app);
     // A link can arrive before its alert does: show the tab it turned up in.
     if (!known) state.alertTab = tabOf(state.data, id) || state.alertTab;
     signedOut(false);

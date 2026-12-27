@@ -257,7 +257,9 @@ const APP_TIMEOUT: Duration = Duration::from_secs(10);
 fn show_with_app(n: &Note, uid: u32) -> anyhow::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     // Only root can create files here. The user may write to this one, but not
-    // swap it for something else, and we read it through our own handle.
+    // swap it for something else, and we read it through our own handle. So the
+    // answer is a hint, not proof: the user's own programs could fake it, just
+    // as they could dismiss the notification. The alert itself is stored first.
     let answer = PathBuf::from(format!(
         "/var/run/leakky-note-{}-{}",
         std::process::id(),
@@ -316,7 +318,8 @@ fn script_input(n: &Note) -> String {
 fn show_with_script(mut c: std::process::Command, n: &Note) -> anyhow::Result<()> {
     let mut child = c.spawn()?;
     if let Some(mut input) = child.stdin.take() {
-        input.write_all(script_input(n).as_bytes())?;
+        // If it quit early, its exit status below says more than this would.
+        let _ = input.write_all(script_input(n).as_bytes());
     }
     let s = child.wait()?;
     anyhow::ensure!(s.success(), "osascript: {s}");
@@ -483,7 +486,9 @@ mod tests {
         let plist = include_str!("../../../macos/app/Info.plist");
         assert!(plist.contains("<key>LeakkyPostsNotifications</key><true/>"));
         std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
-        assert!(!app_can_post(app), "complete, but not owned by root");
+        if !lk_sensors::is_root() {
+            assert!(!app_can_post(app), "complete, but not owned by root");
+        }
         assert!(!app_can_post(Path::new("/Applications/Missing.app")));
         let _ = std::fs::remove_dir_all(app);
     }
@@ -525,6 +530,21 @@ mod tests {
         );
         let input: Value = serde_json::from_str(&script_input(&note)).unwrap();
         assert_eq!(input["body"], note.body);
+    }
+
+    #[test]
+    fn a_script_that_quits_early_is_judged_by_its_exit() {
+        let note = Note {
+            title: "t".into(),
+            subtitle: "s".into(),
+            body: "x".repeat(1 << 20), // more than a pipe holds
+            alert_id: None,
+        };
+        for (program, ok) in [("/usr/bin/true", true), ("/usr/bin/false", false)] {
+            let mut c = std::process::Command::new(program);
+            c.stdin(std::process::Stdio::piped());
+            assert_eq!(show_with_script(c, &note).is_ok(), ok, "{program}");
+        }
     }
 
     #[test]

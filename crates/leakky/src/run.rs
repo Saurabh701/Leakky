@@ -537,7 +537,12 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                 };
                 let chain: Vec<String> = h.attribution.iter().flat_map(|a| a.chain.iter().map(short)).collect();
                 for (f, rec) in h.findings {
-                    let detail = redact_str(&f.detail);
+                    // Which files are decoys stays out of the log.
+                    let detail = if pl.engine.about_decoy(&f) {
+                        "a decoy was opened (see the dashboard)".into()
+                    } else {
+                        redact_str(&f.detail)
+                    };
                     let chain = chain.join(" ← ");
                     // The notifier sees every finding (it logs muted and
                     // repeat skips itself). Who's at the screen is read now,

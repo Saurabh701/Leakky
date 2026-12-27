@@ -1,0 +1,2 @@
+# Paths `leakky replay --decoys` treats as decoys (fake secrets the user planted).
+/Users/dev/.ssh/old-server-backup.pem

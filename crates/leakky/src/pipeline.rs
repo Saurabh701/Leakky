@@ -140,3 +140,71 @@ pub fn short(a: &Actor) -> String {
         other => other.key(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lk_engine::EngineConfig;
+    use lk_store::{AlertStatus, StatusChange};
+
+    /// The whole path of a decoy alert: stored once, notified without naming
+    /// the file, quiet once the user says it's normal for that program.
+    #[test]
+    fn decoy_alerts_are_notified_without_the_file_and_can_be_muted() {
+        let cfg = crate::config::load(None).unwrap();
+        let titles = crate::ui::explanations(&cfg.rules);
+        let resolver = cfg.resolver().unwrap();
+        let mut pl = Pipeline::new(
+            Engine::new(EngineConfig::default(), cfg.rules, resolver),
+            Store::open_in_memory().unwrap(),
+        );
+        let path = "/Users/dev/.aws/credentials-2019";
+        pl.engine.set_decoys([path], None);
+        let open = |ts: i64, exe: &str| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "v": 1, "ts": ts, "source": "replay",
+                "process": {"pid": 9, "ppid": 1, "exe": exe},
+                "kind": {"type": "file_open", "path": path, "access": "read"},
+            }))
+            .unwrap()
+        };
+        let mut notifier = crate::notify::Notifier::new(Some(Severity::Critical));
+
+        let h = pl.handle(open(1, "/opt/backup/bin/backup")).unwrap();
+        assert_eq!(h.findings.len(), 1, "one event, one alert");
+        let (f, rec) = &h.findings[0];
+        let note = notifier.on_finding(f, rec, &titles, 1, true).unwrap();
+        assert_eq!(note.subtitle, "A program opened one of your decoys");
+        for text in [&note.title, &note.subtitle, &note.body, &f.detail] {
+            assert!(
+                !text.contains("credentials-2019") && !text.contains(".aws"),
+                "{text}"
+            );
+        }
+        // the dashboard can still say which file it was
+        let shown = pl.store.event(f_event(&pl, rec)).unwrap().unwrap();
+        assert!(shown.event.to_string().contains(path));
+
+        let muted = StatusChange {
+            status: AlertStatus::Muted,
+            muted_until: None,
+            now: 2,
+            client: "test",
+        };
+        pl.store
+            .set_alert_status(rec.alert_id.unwrap(), muted)
+            .unwrap();
+        let h = pl.handle(open(3, "/opt/backup/bin/backup")).unwrap();
+        let (f, rec) = &h.findings[0];
+        assert!(rec.muted);
+        assert!(notifier.on_finding(f, rec, &titles, 3, true).is_none());
+        // muted for that program only
+        let h = pl.handle(open(4, "/opt/other/bin/other")).unwrap();
+        assert!(h.findings[0].1.new_alert && !h.findings[0].1.muted);
+    }
+
+    fn f_event(pl: &Pipeline, rec: &Recorded) -> i64 {
+        let (_, findings) = pl.store.alert(rec.alert_id.unwrap()).unwrap().unwrap();
+        findings[0].event_ids[0]
+    }
+}

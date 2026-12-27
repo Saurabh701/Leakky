@@ -255,11 +255,12 @@ const TCC = {
 const tccName = (s) => TCC[(s || "").replace(/^kTCCService/, "")] || (s || "").replace(/^kTCCService/, "");
 
 /** One plain sentence for a stored event. */
-function sentence(ev) {
+function sentence(ev, decoy) {
   if (!ev || !ev.kind) return "";
   const k = ev.kind;
   const p = ev.process || {};
   const name = programName(p.exe);
+  if (decoy && k.type === "file_open") return `${name} opened one of your decoys (${tilde(k.path)})`;
   switch (k.type) {
     case "file_open":
       return k.access === "read" ? `${name} read ${pathWords(k.path)}` : `${name} opened ${pathWords(k.path)} to change it`;

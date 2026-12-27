@@ -212,6 +212,11 @@
     paint(true);
     check("Apps on Home open the app", $$("#home-apps a.item").every((a) => a.hash.startsWith("#/apps/")) && $$("#home-apps a.item").length, text("#home-apps"));
 
+    // A decoy is called a decoy, not "your SSH key"
+    const opened = { ts: 1, process: { exe: "/tmp/x" }, kind: { type: "file_open", path: "/Users/dev/.ssh/old-key.pem", access: "read" } };
+    check("a decoy alert says it was a decoy", sentence(opened, true).includes("one of your decoys") && actionNode(opened, true).label === "One of your decoys", sentence(opened, true));
+    check("a decoy alert is explained", explain(DECOY_RULE).title === "A program opened one of your decoys", explain(DECOY_RULE).title);
+
     // Names come from programs we don't trust
     const evil = "<img src=x onerror=window.pwned=1>";
     state.data = { ...real, attention: [{ ...leak, actor_key: `app:${evil}`, title: evil, rule_id: "none" }] };

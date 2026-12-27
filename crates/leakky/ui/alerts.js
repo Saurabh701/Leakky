@@ -2,6 +2,8 @@
 // narrow window it's one or the other.
 "use strict";
 
+/** The built-in detection for the fake secrets the user planted. */
+const DECOY_RULE = "LK-DECOY-001";
 const WIDE = window.matchMedia("(min-width: 1001px)");
 const TABS = [["open", "To check"], ["muted", "Muted"], ["ack", "Done"]];
 const TAB_EMPTY = {
@@ -21,8 +23,9 @@ const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 
 /** One recorded action as { icon, verb, label, sub }. `sub` is always private
  *  detail (a path, command or address). */
-function actionNode(ev) {
+function actionNode(ev, decoy) {
   const k = ev.kind || {};
+  if (decoy && k.type === "file_open") return { icon: "key", verb: "opened", label: "One of your decoys", sub: tilde(k.path) };
   const file = (verb, path) => {
     const t = tilde(path);
     const hit = PATH_WORDS.find(([re]) => re.test(t));
@@ -51,10 +54,10 @@ function actionNode(ev) {
 
 /** [{…node, ts}] for a list of events; what was sent joins the website it
  *  was sent to. Null when some step can't be drawn. */
-function pictureNodes(events) {
+function pictureNodes(events, decoy) {
   const out = [];
   for (const ev of events) {
-    const n = actionNode(ev);
+    const n = actionNode(ev, decoy);
     if (!n) return null;
     const prev = out[out.length - 1];
     if (ev.kind.type === "net_bytes" && prev && prev.icon === "globe") {
@@ -72,9 +75,9 @@ function pictureNodes(events) {
  *  and permission changes have no actionNode, and startup items check here. */
 const REPORTERS = /^bin:.*\/(?:backgroundtaskmanagementd|leakky)$/;
 
-function picture(actor, events) {
+function picture(actor, events, decoy) {
   if (REPORTERS.test(actor)) return null;
-  const nodes = pictureNodes(events);
+  const nodes = pictureNodes(events, decoy);
   if (!nodes || !nodes.length) return null;
   const w = who(actor);
   const t0 = nodes[0].ts;
@@ -137,10 +140,11 @@ function story(a) {
   const ex = explain(a.rule_id);
   const w = who(a.actor_key);
   const events = eventsFor(a);
-  const sentences = events.map(sentence).filter(Boolean);
+  const decoy = a.rule_id === DECOY_RULE;
+  const sentences = events.map((e) => sentence(e, decoy)).filter(Boolean);
   const chain = events.length && a.last_event_id && storyEvents.get(a.last_event_id) ? storyEvents.get(a.last_event_id).chain : ((events[0] && events[0].attribution && events[0].attribution.chain) || []).map(actorKey);
   const by = startedBy(chain, a.actor_key);
-  const pic = picture(a.actor_key, events);
+  const pic = picture(a.actor_key, events, decoy);
   const qa = (q, text) => (text ? h("div", { className: "qa" }, h("h3", { text: q }), h("p", { text })) : null);
   const many = a.count > 1 ? `Happened ${fmtN.format(a.count)} times, first ${clock(a.first_ts)}, last ${clock(a.last_ts)}` : `Happened once, ${clock(a.last_ts)}`;
   return [

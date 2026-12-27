@@ -1,0 +1,7 @@
+# A program goes through ~/.ssh, opens a decoy and uploads something.
+# All data is fake. Run: leakky replay fixtures/decoy.ndjson --decoys fixtures/decoys.txt
+# Not reported: Apple's own Spotlight reading the same file.
+{"v":1,"ts":1795900000000,"source":"replay","process":{"pid":300,"ppid":1,"exe":"/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mdworker_shared"},"kind":{"type":"file_open","path":"/Users/dev/.ssh/old-server-backup.pem","access":"read"}}
+{"v":1,"ts":1795900001000,"source":"replay","process":{"pid":410,"ppid":1,"exe":"/Users/dev/Downloads/free-converter"},"kind":{"type":"file_open","path":"/Users/dev/.ssh/old-server-backup.pem","access":"read"}}
+{"v":1,"ts":1795900002000,"source":"replay","process":{"pid":410,"ppid":1,"exe":"/Users/dev/Downloads/free-converter"},"kind":{"type":"net_connection","proto":"tcp","remote":"198.51.100.23:443","remote_host":"drop.example.net","state":"Established"}}
+{"v":1,"ts":1795900003000,"source":"replay","process":{"pid":410,"ppid":1,"exe":"/Users/dev/Downloads/free-converter"},"kind":{"type":"net_bytes","bytes_in":120,"bytes_out":4096,"interval_ms":2000}}

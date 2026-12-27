@@ -19,6 +19,8 @@ pub struct Options<'a> {
     pub db: Option<&'a Path>,
     pub json: bool,
     pub min_severity: Severity,
+    /// Treat the paths in this file (one a line) as decoys.
+    pub decoys: Option<&'a Path>,
 }
 
 pub(crate) enum Line {
@@ -53,6 +55,15 @@ pub fn run(cfg: Loaded, o: Options) -> Result<()> {
         Engine::new(EngineConfig::default(), cfg.rules, resolver),
         store,
     );
+    if let Some(p) = o.decoys {
+        let list =
+            std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+        let paths = list
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'));
+        pl.engine.set_decoys(paths, None);
+    }
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();

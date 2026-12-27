@@ -273,6 +273,14 @@ Sliding windows per actor tree:
 | LK-SEQ-004 | write to persistence location → exec of that payload | high |
 | LK-SEQ-005 | `security find-*-password` / Keychain DB open → network egress | critical |
 
+### 6.3b Decoys
+
+A decoy is a fake secret the user planted and nothing has a reason to open. The engine gets the exact
+paths (`Engine::set_decoys`) and turns any open of one, by anything but Apple's own services, into
+LK-DECOY-001 (**critical**). It replaces the file rules for that event, so there is one alert, and it
+arms LK-SEQ-001. The path is in the stored event only: not in the finding's text, the log or the
+notification. `leakky replay --decoys FILE` tests this offline.
+
 ### 6.4 Scoring
 `risk(actor) = Σ severity_weight(finding) · e^(−Δt/τ)`, τ = 24 h. Drives the
 dashboard ordering and the "notify" threshold (default: any `high`+ alert notifies

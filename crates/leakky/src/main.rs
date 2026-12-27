@@ -110,6 +110,9 @@ enum Cmd {
         /// Hide findings below this severity
         #[arg(long, value_enum, default_value_t = MinSeverity::Low)]
         min_severity: MinSeverity,
+        /// Treat these paths as decoys (a text file with one path a line)
+        #[arg(long, value_name = "FILE")]
+        decoys: Option<PathBuf>,
     },
     /// Write a scrubbed trace for a bug report to stdout (replay can run it)
     ///
@@ -301,6 +304,7 @@ async fn main() -> ExitCode {
             db,
             json,
             min_severity,
+            decoys,
         } => config::load(rules).and_then(|cfg| {
             replay::run(
                 cfg,
@@ -309,6 +313,7 @@ async fn main() -> ExitCode {
                     db: db.as_deref(),
                     json,
                     min_severity: min_severity.into(),
+                    decoys: decoys.as_deref(),
                 },
             )
             .map(|()| true)

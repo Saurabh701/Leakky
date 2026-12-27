@@ -214,10 +214,11 @@ fn rules_check(cli_rules: Option<&std::path::Path>) -> Result<bool> {
     }
     // The rules Leakky ships leave their tests out; a checkout has them.
     let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
-    let shipped = cfg
-        .dir
-        .as_deref()
-        .is_none_or(|d| real(d) == real(std::path::Path::new(config::INSTALLED_RULES_DIR)));
+    let shipped = results.is_empty()
+        && cfg
+            .dir
+            .as_deref()
+            .is_none_or(|d| real(d) == real(std::path::Path::new(config::INSTALLED_RULES_DIR)));
     if !shipped && !untested.is_empty() {
         println!("  note: no tests for {}", untested.join(", "));
     }

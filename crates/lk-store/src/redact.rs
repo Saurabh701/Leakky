@@ -109,7 +109,8 @@ fn command_secrets(words: &[&str]) -> Vec<(usize, usize)> {
                 | "openssl" | "redis-cli" | "docker" | "podman" | "ldapsearch") => {
                     (prog, sub) = (p, "");
                 }
-                _ if sub.is_empty() => sub = w,
+                // A flag's value can come first: `docker -H host login`
+                _ if sub.is_empty() || *w == "login" => sub = w,
                 _ => {}
             }
             continue;
@@ -324,6 +325,8 @@ mod tests {
             "openssl enc -aes256 -pass pass:SECRET",
             "redis-cli -a SECRET ping",
             "docker login -u me -p SECRET",
+            "docker -H host --context prod login -u me -p SECRET",
+            "podman --root /x login -pSECRET",
             "sudo mysqldump --password SECRET db",
         ] {
             let mut a: Vec<String> = cmd.split(' ').map(String::from).collect();
@@ -360,6 +363,7 @@ mod tests {
             "ssh -p 2222 host",
             "mkdir -p /tmp/a",
             "docker run -p 8080:80 nginx",
+            "docker -H host run -p 8080:80 nginx",
             "curl -o out -fsSL https://x.test/a:b",
             "curl -bu https://x.test",
             "curl -ou https://x.test",

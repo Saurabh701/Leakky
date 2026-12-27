@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Leakky</title>
+    <options customize="never" require-scripts="true" hostArchitectures="arm64"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <allowed-os-versions><os-version min="13.0"/></allowed-os-versions>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <license file="LICENSE" mime-type="text/plain"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <choices-outline><line choice="all"/></choices-outline>
+    <!-- The app first: the monitor's last step opens it. -->
+    <choice id="all" title="Leakky">
+        <pkg-ref id="dev.leakky.app"/>
+        <pkg-ref id="dev.leakky.monitor"/>
+    </choice>
+    <pkg-ref id="dev.leakky.app">app.pkg</pkg-ref>
+    <pkg-ref id="dev.leakky.monitor">monitor.pkg</pkg-ref>
+</installer-gui-script>

@@ -58,6 +58,10 @@ if [ "$mode" = --uninstall ]; then
   if service_loaded; then sudo launchctl bootout "system/$LABEL" || true; fi
   sudo rm -f "$PLIST" /usr/local/bin/leakky
   sudo rm -rf "$BIN_DIR"
+  # The Mac app and its records, if Leakky came from the .pkg installer.
+  sudo rm -rf /Applications/Leakky.app
+  sudo pkgutil --forget dev.leakky.monitor >/dev/null 2>&1 || true
+  sudo pkgutil --forget dev.leakky.app >/dev/null 2>&1 || true
   if id -u "$DASH_USER" >/dev/null 2>&1; then
     sudo dscl . -delete "/Users/$DASH_USER" || true
     sudo dscl . -delete "/Groups/$DASH_USER" || true
@@ -197,7 +201,7 @@ if sudo grep -qi "not.permitted" "$LOGS/leakky.log" 2>/dev/null; then
 fi
 sudo touch "$DATA/.fda-ok"
 echo "Leakky is running in the background and starts at every boot."
-echo "  Dashboard: sudo leakky ui     (sign-in lasts 30 days in that browser)"
+echo "  Dashboard: sudo leakky ui     (sign-in lasts 7 days, or until a restart)"
 echo "  Log:       sudo tail -f $LOGS/leakky.log"
 echo "  Stop:      ./install.sh --uninstall"
 sudo /usr/local/bin/leakky ui || echo "(the dashboard needs a few more seconds; run: sudo leakky ui)"

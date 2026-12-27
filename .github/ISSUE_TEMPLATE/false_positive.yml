@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        **Use fake paths and never paste real tokens, logs or the database.** The dashboard's "Copy details" text is fine to share once you've checked it.
+        **Use fake paths and never paste real tokens, logs or the database.** The dashboard's "Copy details" text is fine to share once you've checked it, and so is a trace from `sudo leakky export --alert ID > trace.ndjson` once you've read it.
   - type: dropdown
     id: kind
     attributes:

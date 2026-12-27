@@ -41,6 +41,11 @@ pub const DEFAULT_PORT: u16 = 7878;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
+const THEME_JS: &str = include_str!("../ui/theme.js");
+const SHELL_JS: &str = include_str!("../ui/shell.js");
+const HOME_JS: &str = include_str!("../ui/home.js");
+const ALERTS_JS: &str = include_str!("../ui/alerts.js");
+const PAGES_JS: &str = include_str!("../ui/pages.js");
 const APP_CSS: &str = include_str!("../ui/app.css");
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
@@ -271,7 +276,8 @@ impl UiState {
 /// Root-only on purpose: whoever holds it can dismiss and mute alerts, and
 /// anything running as the desktop user (the code we watch) could read a
 /// user-owned copy. So opening a new dashboard session takes an admin
-/// password (`sudo leakky ui`); the browser cookie then lasts 30 days.
+/// password (`sudo leakky ui`); the session then lasts 7 days, or until the
+/// dashboard restarts.
 pub fn ensure_token(path: &Path) -> Result<String> {
     if let Ok(t) = std::fs::read_to_string(path) {
         let t = t.trim().to_owned();
@@ -534,6 +540,9 @@ fn client_label(headers: &HeaderMap) -> String {
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    if ua.contains("LeakkyApp/") {
+        return "dashboard (Leakky app)".into();
+    }
     let browser = ["Edg/", "Firefox/", "Chrome/", "Safari/", "curl/"]
         .iter()
         .find(|b| ua.contains(**b))
@@ -740,6 +749,26 @@ pub fn router(st: Arc<UiState>) -> Router {
         .route(
             "/app.js",
             get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }),
+        )
+        .route(
+            "/theme.js",
+            get(|| async { asset("text/javascript; charset=utf-8", THEME_JS) }),
+        )
+        .route(
+            "/shell.js",
+            get(|| async { asset("text/javascript; charset=utf-8", SHELL_JS) }),
+        )
+        .route(
+            "/home.js",
+            get(|| async { asset("text/javascript; charset=utf-8", HOME_JS) }),
+        )
+        .route(
+            "/alerts.js",
+            get(|| async { asset("text/javascript; charset=utf-8", ALERTS_JS) }),
+        )
+        .route(
+            "/pages.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PAGES_JS) }),
         )
         .route(
             "/app.css",
@@ -966,7 +995,27 @@ mod tests {
         // static page is public, with CSP
         let (s, hs, body) = status(&r, req("GET", "/", h).body(Body::empty()).unwrap()).await;
         assert_eq!(s, StatusCode::OK);
-        assert!(body.contains("app.js"));
+        // every script and stylesheet the page asks for is served, and nothing
+        // is inline (the CSP would block it)
+        let assets: Vec<&str> = body
+            .split(['"', '\''])
+            .filter(|s| s.starts_with('/') && (s.ends_with(".js") || s.ends_with(".css")))
+            .collect();
+        assert_eq!(assets.len(), 7, "{assets:?}");
+        for a in assets {
+            let (s, _, text) = status(&r, req("GET", a, h).body(Body::empty()).unwrap()).await;
+            assert_eq!(s, StatusCode::OK, "{a}");
+            // names, paths and commands come from programs we don't trust
+            for unsafe_html in [
+                "innerHTML =",
+                "outerHTML",
+                "insertAdjacentHTML",
+                "document.write",
+            ] {
+                assert!(!text.contains(unsafe_html), "{a} uses {unsafe_html}");
+            }
+        }
+        assert!(!body.contains("<script>") && !body.contains("style="));
         assert!(hs[header::CONTENT_SECURITY_POLICY]
             .to_str()
             .unwrap()
@@ -1250,5 +1299,12 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(client_label(&h), "dashboard (Chrome)");
+        h.insert(
+            header::USER_AGENT,
+            "Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 (KHTML, like Gecko) LeakkyApp/0.1.0"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(client_label(&h), "dashboard (Leakky app)");
     }
 }

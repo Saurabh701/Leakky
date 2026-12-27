@@ -187,6 +187,48 @@ fn run_refuses_without_root() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("needs root"));
 }
 
+/// `export` must give a trace that replays to the same findings, credited
+/// to the same programs, with nothing left that could identify the Mac.
+#[test]
+fn exported_trace_replays_the_same() {
+    let findings = |file: &str| {
+        let out = leakky(&["replay", file, "--json"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut v: Vec<(String, String)> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .map(|f| (f["rule_id"].to_string(), f["actor_key"].to_string()))
+            .collect();
+        v.sort();
+        v
+    };
+    let out = leakky(&["export", "fixtures/sample.ndjson"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let trace = String::from_utf8(out.stdout).unwrap();
+    assert!(trace.starts_with("# Leakky export"));
+    // Website names and server addresses from the fixture are gone.
+    for gone in ["collector.helpful-theme.dev", "203.0.113."] {
+        assert!(!trace.contains(gone), "{gone} survived the export");
+    }
+    let dir = std::env::temp_dir().join(format!("leakky-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("trace.ndjson");
+    std::fs::write(&file, &trace).unwrap();
+    let after = findings(file.to_str().unwrap());
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(!after.is_empty());
+    assert_eq!(findings("fixtures/sample.ndjson"), after);
+}
+
 /// One real (scrubbed) eslogger record per event type, recorded on macOS
 /// 26.5. Guards the normalizer against format drift.
 #[test]

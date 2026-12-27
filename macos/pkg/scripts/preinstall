@@ -1,0 +1,20 @@
+#!/bin/bash -p
+# -p: ignore BASH_ENV and functions from the environment, so another program
+# can't slip its own code in to run as root.
+# Runs as root before files are replaced. Stops Leakky, because it alerts
+# (LK-SELF-001) when its own files change while it runs. Deletes nothing.
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+launchctl bootout system/dev.leakky.daemon 2>/dev/null
+# A copy started with ./start.sh, and the old version of the app
+pkill -TERM -u root -f '^/usr/local/libexec/leakky/leakky run' 2>/dev/null
+pkill -TERM -f '^/Applications/Leakky.app/Contents/MacOS/Leakky' 2>/dev/null
+for _ in $(seq 20); do
+  pgrep -u root -f '^/usr/local/libexec/leakky/leakky run' >/dev/null || exit 0
+  sleep 0.5
+done
+# Files weren't replaced. Put the service back, so watching goes on.
+[ -f /Library/LaunchDaemons/dev.leakky.daemon.plist ] &&
+  launchctl bootstrap system /Library/LaunchDaemons/dev.leakky.daemon.plist
+echo "Leakky didn't stop, so it wasn't updated." >&2
+exit 1

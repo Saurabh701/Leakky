@@ -137,7 +137,13 @@ impl Sensor for EsloggerSensor {
                     Ok(status) => format!("eslogger exited: {status}"),
                     Err(e) => format!("eslogger failed: {e:#}"),
                 };
-                tracing::warn!("{detail}; restarting in {backoff:?}");
+                // Waiting for the user to switch on Full Disk Access: notice soon.
+                let wait = if has_full_disk_access() {
+                    backoff
+                } else {
+                    backoff.min(Duration::from_secs(5))
+                };
+                tracing::warn!("{detail}; restarting in {wait:?}");
                 if tx
                     .send(crate::health_event(Source::Es, "restarting", &detail))
                     .await
@@ -145,7 +151,7 @@ impl Sensor for EsloggerSensor {
                 {
                     return Ok(());
                 }
-                tokio::time::sleep(backoff).await;
+                tokio::time::sleep(wait).await;
                 // A run that lasted a while resets the backoff.
                 backoff = if started.elapsed() > Duration::from_secs(300) {
                     Duration::from_secs(1)
@@ -226,11 +232,15 @@ async fn run_once(
     Ok(child.wait().await?)
 }
 
+const FIRST_BEAT: Duration = Duration::from_secs(5);
+
 /// Periodic `ok`/`degraded` report: record volume, and how many records we
 /// couldn't read. A macOS update that changes eslogger's JSON shows up here
 /// instead of as a silent "all clear".
 struct Beat {
     last: std::time::Instant,
+    /// Nothing reported yet since eslogger started.
+    first: bool,
     records: u64,
     unreadable: u64,
     /// Messages the kernel dropped (gaps in `global_seq_num`).
@@ -243,6 +253,7 @@ impl Beat {
     fn new() -> Self {
         Self {
             last: std::time::Instant::now(),
+            first: true,
             records: 0,
             unreadable: 0,
             missed: 0,
@@ -262,11 +273,27 @@ impl Beat {
     }
 
     fn due(&mut self) -> Option<Event> {
-        if self.last.elapsed() < crate::HEARTBEAT {
+        // The first report comes early, once there's enough to judge, so the
+        // page doesn't call a working sensor broken for another 30 s.
+        let early = self.first && self.records >= 50;
+        let elapsed = self.last.elapsed();
+        if elapsed < if early { FIRST_BEAT } else { crate::HEARTBEAT } {
             return None;
         }
-        let ev = beat_event(self.records, self.unreadable, self.missed);
+        let ev = beat_event(
+            self.records,
+            self.unreadable,
+            self.missed,
+            elapsed.as_secs(),
+        );
+        // A few seconds are too little to call it partly blind.
+        if elapsed < crate::HEARTBEAT
+            && !matches!(&ev.kind, EventKind::SensorHealth { status, .. } if status == "ok")
+        {
+            return None;
+        }
         *self = Self {
+            first: false,
             last_seq: self.last_seq,
             ..Self::new()
         };
@@ -282,8 +309,7 @@ impl Beat {
 /// system was calm (apparently messages eslogger itself doesn't print).
 /// Real drops under a flood are much larger, so flag only when at least 300
 /// are missing in a heartbeat and they're over a quarter of all messages.
-fn beat_event(records: u64, unreadable: u64, missed: u64) -> Event {
-    let secs = crate::HEARTBEAT.as_secs();
+fn beat_event(records: u64, unreadable: u64, missed: u64, secs: u64) -> Event {
     if missed >= 300 && missed * 4 > records + missed {
         return crate::health_event(
             Source::Es,
@@ -583,11 +609,43 @@ mod tests {
             EventKind::SensorHealth { status, .. } => status,
             _ => unreachable!(),
         };
-        assert_eq!(status(beat_event(1000, 10, 0)), "ok");
-        assert_eq!(status(beat_event(1000, 80, 0)), "degraded");
-        assert_eq!(status(beat_event(10, 10, 0)), "ok", "too few to judge");
-        assert_eq!(status(beat_event(3000, 0, 210)), "ok", "the normal ~6% gap");
-        assert_eq!(status(beat_event(3000, 0, 5000)), "degraded", "flood drops");
+        assert_eq!(status(beat_event(1000, 10, 0, 30)), "ok");
+        assert_eq!(status(beat_event(1000, 80, 0, 30)), "degraded");
+        assert_eq!(status(beat_event(10, 10, 0, 30)), "ok", "too few to judge");
+        assert_eq!(
+            status(beat_event(3000, 0, 210, 30)),
+            "ok",
+            "the normal ~6% gap"
+        );
+        assert_eq!(
+            status(beat_event(3000, 0, 5000, 30)),
+            "degraded",
+            "flood drops"
+        );
+    }
+
+    #[test]
+    fn first_report_is_early_but_needs_evidence() {
+        let ago = |s| std::time::Instant::now() - Duration::from_secs(s);
+        let mut b = Beat::new();
+        b.last = ago(6);
+        b.records = 49;
+        assert!(b.due().is_none(), "too few records to call it working");
+        b.records = 50;
+        assert!(b.due().is_some());
+        b.last = ago(6);
+        b.records = 50;
+        assert!(b.due().is_none(), "then every 30 s");
+        b.last = ago(31);
+        assert!(b.due().is_some());
+        // 3 of 50 unreadable in 6 s could be chance: wait for the full 30 s
+        let mut b = Beat::new();
+        (b.records, b.unreadable) = (50, 3);
+        b.last = ago(6);
+        assert!(b.due().is_none(), "too early for bad news");
+        b.last = ago(31);
+        let ev = b.due().expect("reported in full");
+        assert!(matches!(ev.kind, EventKind::SensorHealth { status, .. } if status == "degraded"));
     }
 
     #[test]

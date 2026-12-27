@@ -23,7 +23,10 @@ let done = false;
 async function finish(code) {
   if (done) return;
   done = true;
-  await Promise.all(kids.map((k) => k.exitCode !== null || k.signalCode ? null : new Promise((r) => { k.on("exit", r); k.kill(); })));
+  const running = (k) => k.pid && k.exitCode === null && !k.signalCode;
+  const gone = Promise.all(kids.filter(running).map((k) => new Promise((r) => { k.on("exit", r); k.kill(); })));
+  await Promise.race([gone, sleep(5000)]);
+  for (const k of kids.filter(running)) k.kill("SIGKILL");
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   process.exit(code);
 }
@@ -36,13 +39,14 @@ const freePort = () => new Promise((r) => { const s = net.createServer().listen(
 try {
   const db = path.join(tmp, "ui.db");
   const rules = ["--rules", path.join(root, "rules")];
-  execFileSync(bin, ["replay", path.join(root, "fixtures/sample.ndjson"), "--db", db, ...rules], { stdio: "ignore" });
+  execFileSync(bin, ["replay", path.join(root, "fixtures/sample.ndjson"), "--db", db, ...rules], { stdio: "ignore", timeout: 30_000 });
   const server = spawn(bin, ["ui", "--serve", "--no-open", "--db", db, ...rules, "--port", String(await freePort())]);
   kids.push(server);
   let link = "";
   server.stdout.on("data", (d) => (link += d));
   const debug = await freePort();
   kids.push(spawn(chrome, ["--headless=new", "--no-first-run", "--disable-background-networking", `--user-data-dir=${path.join(tmp, "profile")}`, `--remote-debugging-port=${debug}`, "about:blank"], { stdio: "ignore" }));
+  for (const k of kids) k.on("error", (e) => { console.error(e.message); finish(1); });
 
   let page;
   for (let i = 0; i < 80 && !(page && link.includes("\n")); i++) {

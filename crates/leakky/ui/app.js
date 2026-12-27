@@ -436,6 +436,7 @@ function toast(message, undo, button) {
 /** Change alert status, then refresh. `prev` is what Undo restores.
  *  `days` is the mute length (0 = no end date). */
 async function setStatus(ids, status, message, prev, days) {
+  answered();
   try {
     const res = await send("/api/alerts/status", days == null ? { ids, status } : { ids, status, days });
     // The alert has left this tab, so stop pointing at it.
@@ -756,7 +757,7 @@ function renderBulk(attention) {
   }
   const ask = () =>
     box.replaceChildren(
-      h("span", { className: "muted", text: `Dismiss all ${attention.length}? They come back if they happen again.` }),
+      question(`Dismiss all ${attention.length}? They come back if they happen again.`),
       h("button", {
         type: "button",
         className: "btn danger",
@@ -803,11 +804,22 @@ function renderHistory(rows, now) {
   );
 }
 
+/** "Are you sure?", next to its buttons. The page isn't redrawn under it: with
+ *  something new recorded every few seconds, it would be gone before you could
+ *  answer. For a minute only, so that one left open doesn't hide what's new. */
+function question(text) {
+  const q = h("span", { className: "muted question", text });
+  q.askedAt = Date.now();
+  return q;
+}
+const answered = () => [...document.querySelectorAll("#pages .question")].forEach((q) => q.classList.remove("question"));
+const questionOpen = () => [...document.querySelectorAll("#pages .question")].some((q) => q.offsetParent && Date.now() - q.askedAt < 60e3);
+
 function twoStepButton(label, confirmText, run) {
   const box = h("span", { className: "bulk" });
   const ask = () =>
     box.replaceChildren(
-      h("span", { className: "muted", text: confirmText }),
+      question(confirmText),
       h("button", { type: "button", className: "btn danger", text: "Yes, dismiss", onclick: run }),
       h("button", { type: "button", className: "btn", text: "Cancel", onclick: idle }),
     );
@@ -1260,13 +1272,17 @@ function paint(force) {
     page === "home" ? stats && stats.events : stats && stats.sensors, stats && [stats.needs_access, stats.access_starting], $("page-activity").clientWidth, [...state.newIds], state.showInfo,
   ]);
   if (!force && sig === state.painted) return;
-  state.painted = sig;
   // On Home, the big answer already says it when nothing else needs a look.
   // (Except Full Disk Access: that needs the steps, first of all on a new Mac.)
   const saidByHome = page === "home" && !attention.length && !(health.stats && (health.stats.needs_access || health.stats.access_starting));
   renderBlind(saidByHome ? [] : blind);
   renderNoNotify();
   renderNavCount(attention.length);
+  // Another page, tab or alert, or a list that locked, can't wait.
+  const view = JSON.stringify([page, id, key, state.alertTab, state.decoys && state.decoys.locked]);
+  if (!force && view === state.view && questionOpen()) return;
+  state.view = view;
+  state.painted = sig;
   if (page === "home") renderHome(d);
   if (page === "alerts") renderAlerts(d);
   if (page === "apps") renderApps(d);

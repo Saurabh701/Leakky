@@ -276,6 +276,28 @@
       setBlur(true);
       check("blur hides decoy names", $$("#decoy-list strong .private").length === 1, text("#decoy-list"));
       setBlur(false);
+      // On a real Mac something new is recorded all the time.
+      const moreEvents = () => {
+        state.data = { ...state.data, sum: { ...state.data.sum, more: Math.random() } };
+        paint();
+      };
+      const offered = (list, words) => $$(list).some((b) => b.textContent.startsWith(words));
+      press("#decoy-list button", "Replace");
+      moreEvents();
+      check("new activity leaves an open question alone", offered("#decoy-list button", "Yes, replace"), text("#decoy-list"));
+      state.decoys = { locked: true };
+      paint();
+      check("but the list still locks", text("#decoy-list").includes("Only you should know"), text("#decoy-list"));
+      state.decoys = null;
+      await loadDecoys();
+      paint(true);
+      press("#decoy-list button", "Replace");
+      moreEvents();
+      const realNow = Date.now;
+      Date.now = () => realNow() + 61e3;
+      moreEvents();
+      Date.now = realNow;
+      check("a question left open for a minute goes away", !offered("#decoy-list button", "Yes, replace") && offered("#decoy-list button", "Replace"), text("#decoy-list"));
       press("#decoy-list button", "Replace");
       press("#decoy-list button", "Yes, replace");
       check("replace swaps it for a new one", await until(() => text("#decoy-list strong") === "~/.ssh/made-up.pem"), text("#decoy-list"));
@@ -288,6 +310,18 @@
       check("a missing decoy says so", text("#decoy-list").includes("no longer there"), text("#decoy-list"));
       await go("#/home");
       check("leaving the page forgets the list", state.decoys === null, JSON.stringify(state.decoys));
+      await go("#/alerts");
+      press("#page-alerts button", "It's normal for");
+      moreEvents();
+      check("choosing how long to mute isn't interrupted", offered("#page-alerts button", "7 days"), "gone");
+      press("#page-alerts button", "Cancel");
+      moreEvents();
+      press("#bulk button", "Dismiss all");
+      moreEvents();
+      check("nor is dismissing all", offered("#bulk button", "Cancel"), text("#bulk"));
+      press("#bulk button", "Cancel");
+      check("cancel brings the button back", offered("#page-alerts button", "It's normal for") && !offered("#page-alerts button", "7 days"), "missing");
+      await go("#/home");
     } finally {
       send = realSend;
       refresh = realRefresh;

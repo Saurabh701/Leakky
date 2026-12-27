@@ -128,8 +128,8 @@ macos/build-pkg.sh      # prints where it put Leakky-<version>.pkg; open that fi
 ```
 
 1. Go through the installer. It asks for your password and opens Leakky at the end. The package
-   isn't signed, so macOS blocks a downloaded copy: choose **Done**, then **Open Anyway** in System
-   Settings → Privacy & Security.
+   isn't signed, so macOS blocks a downloaded copy at first. Choose **Done** (that only closes the
+   message), then **Open Anyway** near the bottom of System Settings → Privacy & Security.
 2. Choose **Sign in…** and enter your Mac password. macOS asks for it; Leakky never sees it.
 3. Follow the **Full Disk Access** steps on the page. After every update, switch that access off
    and on again: macOS ties it to the exact build.

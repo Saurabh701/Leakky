@@ -94,18 +94,42 @@
   <h2>Install in four steps</h2>
   <ol class="grid four">
     <li><span class="node"><svg class="line" aria-hidden="true"><use href="#i-down"/></svg></span><div><h3>1. Open the download</h3><p>Then open <b>Install Leakky</b></p></div></li>
-    <li><span class="node"><svg class="line" aria-hidden="true"><use href="#i-allow"/></svg></span><div><h3>2. Allow it</h3><p><b>System Settings → Privacy &amp; Security → Open Anyway</b></p></div></li>
+    <li><span class="node"><svg class="line" aria-hidden="true"><use href="#i-allow"/></svg></span><div><h3>2. Allow it</h3><p>macOS blocks it at first. <a href="#allow">See how</a></p></div></li>
     <li><span class="node"><svg class="line" aria-hidden="true"><use href="#i-user"/></svg></span><div><h3>3. Sign in</h3><p>With your Mac password</p></div></li>
     <li><span class="node"><svg class="line" aria-hidden="true"><use href="#i-disk"/></svg></span><div><h3>4. Turn on Full Disk Access</h3><p>Leakky shows you how</p></div></li>
   </ol>
   <p class="actions"><a class="btn" href="https://github.com/Saurabh701/Leakky/releases/latest/download/Leakky.dmg"><svg class="solid" aria-hidden="true"><use href="#i-apple"/></svg>Download for Mac</a></p>
 </section>
 
-<section class="band" id="questions">
+<section class="band" id="allow">
+  <h2>If macOS blocks it</h2>
+  <ol class="grid three allow">
+    <li>
+      <div class="mock dialog" aria-hidden="true"><b>“Install Leakky.pkg” Not Opened</b><span>Apple could not verify “Install Leakky.pkg” is free of malware…</span><i class="on">Done</i><i>Move to Trash</i></div>
+      <div><h3>Choose Done</h3><p>This only closes the message. You're not finished yet.</p></div>
+    </li>
+    <li>
+      <div class="mock" aria-hidden="true"><b>Privacy &amp; Security</b><span>“Install Leakky.pkg” was blocked to protect your Mac.</span><i class="on">Open Anyway</i></div>
+      <div><h3>Choose Open Anyway</h3><p>In <b>System Settings → Privacy &amp; Security</b>, near the bottom. No button? Open the installer again first.</p></div>
+    </li>
+    <li>
+      <div class="mock dialog" aria-hidden="true"><svg class="line"><use href="#i-shield"/></svg><b>Install Leakky</b><span>Enter your Mac password to go on.</span><i class="on">Continue</i></div>
+      <div><h3>Install</h3><p>Confirm once more, then go through the installer.</p></div>
+    </li>
+  </ol>
+  <div class="trust">
+    <div><h3>How do I know it's safe?</h3><p>Only allow it if you got it here or from GitHub. The <a href="https://github.com/Saurabh701/Leakky">code is public</a>, GitHub builds the download from it, and each release has a <a href="https://github.com/Saurabh701/Leakky/releases/latest">checksum</a>.</p></div>
+    <div><h3>Prefer to build it yourself?</h3><p>You won't see the warning. You need <a href="https://rustup.rs">Rust</a>. This installs the monitor and dashboard, without the Mac app.</p>
+<pre tabindex="0"><code>git clone https://github.com/Saurabh701/Leakky.git
+cd Leakky
+./install.sh</code></pre></div>
+  </div>
+</section>
+
+<section class="band tint" id="questions">
   <h2>Questions</h2>
   <div class="faq">
     <details open><summary>Does it stop attacks?</summary><p>No. It only tells you, and it won't catch everything. It's an early version that hasn't been independently audited.</p></details>
-    <details><summary>Why does macOS block it?</summary><p>Leakky doesn't have a paid Apple developer account yet, so macOS can't tell who made it. Only allow it if you got it here or from GitHub, or <a href="https://github.com/Saurabh701/Leakky#quick-start">build it yourself</a>.</p></details>
     <details><summary>Why does it need so much access?</summary><p>macOS only shows what other programs do to an administrator with Full Disk Access.</p></details>
     <details><summary>Will it slow my Mac down?</summary><p>It used about 45 MB of memory on an 8 GB MacBook, and 3 to 26% of one processor core.</p></details>
     <details><summary>How do I update or remove it?</summary><p>To update, install the new version, then switch Full Disk Access off and on. To remove it, choose <b>Uninstall Leakky…</b> in its menu.</p></details>

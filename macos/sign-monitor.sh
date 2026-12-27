@@ -5,4 +5,7 @@
 # (DYLD_INSERT_LIBRARIES). The monitor has Full Disk Access, so a program that
 # got inside it could borrow that. No certificate is needed ("-").
 set -euo pipefail
-codesign --force --options runtime --identifier leakky --sign - "$1" 2>/dev/null
+if ! out=$(codesign --force --options runtime --identifier leakky --sign - "$1" 2>&1); then
+  echo "Couldn't sign $1: $out" >&2
+  exit 1
+fi

@@ -44,7 +44,18 @@ cc -dynamiclib -o "$tmp/in.dylib" "$tmp/in.c"
 cc -o "$tmp/monitor" "$tmp/main.c"
 expect "unsigned, code can be loaded into it" "$(DYLD_INSERT_LIBRARIES="$tmp/in.dylib" "$tmp/monitor")" INJECTED
 macos/sign-monitor.sh "$tmp/monitor"
-expect "signed, it can't" "$(DYLD_INSERT_LIBRARIES="$tmp/in.dylib" "$tmp/monitor")" ""
+expect "it's signed with the hardened runtime" \
+  "$(codesign -dv "$tmp/monitor" 2>&1 | grep -c 'flags=.*runtime')" 1
+got=$(DYLD_INSERT_LIBRARIES="$tmp/in.dylib" "$tmp/monitor")
+sip=$(csrutil status)
+if [ -n "$got" ] && [[ "$sip" == *disabled* ]]; then
+  # macOS only enforces this with System Integrity Protection on.
+  echo "skip  signed, it can't: this is macOS $(sw_vers -productVersion) and $sip"
+else
+  expect "signed, it can't (macOS $(sw_vers -productVersion), $sip)" "$got" ""
+fi
+if macos/sign-monitor.sh "$tmp/missing" 2>/dev/null; then echo "FAIL  a failed signing isn't noticed" >&2; exit 1; fi
+echo "ok    a failed signing is noticed"
 if awk -f rules/strip-tests.awk rules/default.yaml | grep -q 'event:'; then
   echo "FAIL  attack examples are left in the shipped rules" >&2; exit 1
 fi

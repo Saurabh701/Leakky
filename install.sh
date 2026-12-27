@@ -140,7 +140,8 @@ echo "Installing root-owned copies (sudo may ask for your password)…"
 sudo install -d -o root -g wheel -m 755 "$BIN_DIR"
 # Only replace the binary when it changed: macOS ties the Full Disk Access
 # grant to this exact build, so every new build needs it switched on again.
-signed=$(mktemp -d)/leakky
+work=$(mktemp -d)
+signed=$work/leakky
 install -m 755 target/release/leakky "$signed"
 macos/sign-monitor.sh "$signed"
 if ! sudo cmp -s "$signed" "$BIN"; then
@@ -156,9 +157,13 @@ ensure_dash_user
 # other file in here stays root-only (0600).
 sudo install -d -o root -g "$DASH_USER" -m 750 "$DATA"
 sudo install -d -o root -g wheel -m 755 "$DATA/rules"
+# Without the rules' tests: they hold examples of attacks (see the script).
 for f in rules/*.yaml; do
-  sudo install -o root -g wheel -m 644 "$f" "$DATA/rules/"
+  awk -f rules/strip-tests.awk "$f" >"$work/rules.yaml"
+  sudo install -o root -g wheel -m 644 "$work/rules.yaml" "$DATA/rules/$(basename "$f")"
 done
+rm "$signed" "$work/rules.yaml"
+rmdir "$work"
 # Rule files deleted from the checkout go away from the install too.
 for f in $(sudo find "$DATA/rules" -maxdepth 1 -name '*.yaml' -exec basename {} \;); do
   [ -f "rules/$f" ] || sudo rm -f "$DATA/rules/$f"

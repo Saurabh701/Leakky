@@ -181,7 +181,8 @@ end to end; they are **not** evidence of real-world detection coverage.
 
 1. **Observe.** Four sensors cover different things:
    - file, process and permission activity, via Apple's `eslogger` (system-wide);
-   - network connections and upload sizes, via `lsof` and `nettop`;
+   - network connections and upload sizes, via `lsof` and `nettop`, plus `tcpdump` for TCP
+     connections too short for those (opening and closing packets only, no contents);
    - startup items and permissions, via snapshot diffs;
    - installed extensions and MCP servers.
 2. **Filter.** Most raw events are dropped early: Apple's own daemons, and paths no rule
@@ -336,8 +337,8 @@ much as what it detects. These are the controls it has (described, not audited):
     built-in tools like `python3` or `osascript`.
 - **It doesn't see inside traffic.** It sees where data went and how much, not what was sent.
   A destination is shown as an address when no name was seen for it (e.g. some encrypted DNS
-  setups, or apps that hide the name in the secure-connection setup). Very short connections
-  (under about 2 seconds) can be missed.
+  setups, or apps that hide the name in the secure-connection setup). Very short
+  exchanges (under about 2 seconds) over QUIC (HTTP/3) or other UDP can be missed.
 - **Its view depends on `eslogger`.** A macOS update could change it. Leakky shows a "partly
   blind" warning when it can't read the feed, rather than a false all-clear.
 - **No signed releases yet.** You build from source (the Mac app: Apple silicon only), and Full Disk Access must be re-granted

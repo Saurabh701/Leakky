@@ -64,6 +64,22 @@ const SECRET_FLAGS: &[&str] = &[
     "--client-secret",
 ];
 
+/// curl's short options that take no value, so `u` can follow them: `-su`.
+const CURL_SWITCHES: &str = "#012346:aBfgGiIjJklLMnNOpqRsSvVZ";
+
+/// Where the login starts in a curl word: `-ubob:x`, `-su`, `--user=bob:x`.
+/// The end of the word means it's the next one.
+fn curl_login(w: &str) -> Option<usize> {
+    for f in ["--user=", "--proxy-user="] {
+        if w.starts_with(f) {
+            return Some(f.len());
+        }
+    }
+    let short = w.strip_prefix('-').filter(|s| !s.starts_with('-'))?;
+    let at = short.find(|c| !CURL_SWITCHES.contains(c))?;
+    short[at..].starts_with(['u', 'U']).then_some(at + 2)
+}
+
 /// Where the secrets are in a command: (word, offset of the secret in it).
 /// Short flags mean different things to different programs (`-p` is a port
 /// for ssh, a password for sshpass), so these go by the program's name.
@@ -118,17 +134,14 @@ fn command_secrets(words: &[&str]) -> Vec<(usize, usize)> {
             "docker" | "podman" if sub == "login" => "-p",
             "ldapsearch" => "-w",
             "curl" => {
-                if let Some(c) = w.find(':') {
-                    if ["-u", "-U", "--user=", "--proxy-user="]
-                        .iter()
-                        .any(|f| w.starts_with(f))
-                    {
-                        out.push((i, c + 1));
+                if matches!(*w, "--user" | "--proxy-user") {
+                    login = true;
+                } else if let Some(from) = curl_login(w) {
+                    if from == w.len() {
+                        login = true;
+                    } else {
+                        out.extend(w[from..].find(':').map(|c| (i, from + c + 1)));
                     }
-                } else {
-                    // -u, or at the end of combined flags: -su
-                    login = matches!(*w, "--user" | "--proxy-user")
-                        || (!w.starts_with("--") && w.ends_with(['u', 'U']));
                 }
                 continue;
             }
@@ -294,6 +307,7 @@ mod tests {
             "curl -u bob:SECRET https://x.test",
             "curl -su bob:SECRET https://x.test",
             "curl -ubob:SECRET https://x.test",
+            "curl -sSLubob:SECRET https://x.test",
             "/usr/bin/curl --user=bob:SECRET https://x.test",
             "curl --proxy-user bob:SECRET https://x.test",
             "curl -H X-Api-Key:SECRET https://x.test",
@@ -347,6 +361,8 @@ mod tests {
             "mkdir -p /tmp/a",
             "docker run -p 8080:80 nginx",
             "curl -o out -fsSL https://x.test/a:b",
+            "curl -bu https://x.test",
+            "curl -ou https://x.test",
             "security find-generic-password -w -s Chrome",
             "mysql -u root -p db",
             "zip -r a.zip /Users/a/Documents",

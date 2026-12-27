@@ -369,9 +369,17 @@ function setSession(id) {
   try {
     if (id) sessionStore().setItem(SESSION_KEY, id);
     else sessionStore().removeItem(SESSION_KEY);
-    if (APP) localStorage.removeItem(SESSION_KEY); // saved by version 0.1.0
   } catch (_) {
     /* in-memory only */
+  }
+}
+/** Version 0.1.0 of the app saved the sign-in in a file. */
+function dropSavedSession() {
+  if (!APP) return;
+  try {
+    localStorage.removeItem(SESSION_KEY);
+  } catch (_) {
+    /* nothing was saved */
   }
 }
 function authHeaders(extra) {
@@ -1321,6 +1329,7 @@ function wire() {
 }
 
 (async () => {
+  dropSavedSession();
   wire();
   showStartup("Loading…", "");
   await signInFromHash().catch(() => {});

@@ -6,7 +6,7 @@ fn main() {
     let script = "../../rules/strip-tests.awk";
     println!("cargo:rerun-if-changed={rules}");
     println!("cargo:rerun-if-changed={script}");
-    let out = Command::new("/usr/bin/awk")
+    let out = Command::new("awk")
         .args(["-f", script, rules])
         .output()
         .expect("running awk");

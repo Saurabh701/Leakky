@@ -12,6 +12,6 @@ Installing Leakky
 
 IS IT SAFE?
 Only do this if you downloaded Leakky from one of these:
-  https://leakky.vercel.app
+  https://leakky.saurabhs.dev
   https://github.com/Saurabh701/Leakky
 The code is public, and GitHub builds this download from it.

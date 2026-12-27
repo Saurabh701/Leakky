@@ -20,6 +20,7 @@ wait "$swift"
 # Each part installs into a folder of its own, so installing never changes
 # the permissions of a shared one such as /Library or /Applications.
 install -m 755 target/release/leakky macos/pkg/monitor/start-monitor.sh macos/pkg/monitor/uninstall.sh "$work/monitor/"
+macos/sign-monitor.sh "$work/monitor/leakky"
 install -m 644 launchd/dev.leakky.daemon.plist "$work/monitor/"
 install -m 644 rules/actors.yaml "$work/monitor/rules/"
 awk -f rules/strip-tests.awk rules/default.yaml >"$work/monitor/rules/default.yaml"

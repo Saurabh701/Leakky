@@ -5,6 +5,24 @@
 # (LK-SELF-001) when its own files change while it runs. Deletes nothing.
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+# Before anything else: could another program swap what root is about to run?
+if ! bad=$("$(dirname "$0")/unsafe-folder"); then
+  echo "Not installed: couldn't check who can change Leakky's folders" >&2
+  exit 1
+fi
+if [ -n "$bad" ]; then
+  echo "Not installed: programs other than root can change $bad" >&2
+  uid=$(stat -f %u /dev/console)
+  if [ "$uid" -ge 500 ]; then
+    # The folder is passed as data, never put into the script.
+    launchctl asuser "$uid" sudo -u "#$uid" osascript -e 'on run a' \
+      -e 'display alert "Leakky can’t be installed safely yet" message "Other programs can change the folder " & item 1 of a & ", so one of them could replace Leakky and take over this Mac. Nothing was changed. To fix it, look for “installed safely” at github.com/Saurabh701/Leakky." as critical giving up after 120' \
+      -e 'end run' "$bad" >/dev/null 2>&1
+  fi
+  exit 1
+fi
+
 launchctl bootout system/dev.leakky.daemon 2>/dev/null
 # A copy started with ./start.sh, and the old version of the app
 pkill -TERM -u root -f '^/usr/local/libexec/leakky/leakky run' 2>/dev/null

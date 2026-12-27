@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 pub const INSTALLED_RULES_DIR: &str = "/Library/Application Support/Leakky/rules";
 
-const EMBEDDED_DEFAULT: &str = include_str!("../../../rules/default.yaml");
+/// Without the rules' tests: see build.rs.
+const EMBEDDED_DEFAULT: &str = include_str!(concat!(env!("OUT_DIR"), "/default.yaml"));
 const EMBEDDED_ACTORS: &str = include_str!("../../../rules/actors.yaml");
 
 pub struct Loaded {
@@ -88,5 +89,25 @@ pub fn load(explicit: Option<&Path>) -> Result<Loaded> {
             origin: "embedded defaults".into(),
             dir: None,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_rules_are_the_same_rules_without_their_tests() {
+        let full = include_str!("../../../rules/default.yaml");
+        let load = |t: &str| RuleSet::from_sources(&[("t".into(), t.into())]).unwrap();
+        let (full, shipped) = (load(full), load(EMBEDDED_DEFAULT));
+        assert_eq!(full.len(), shipped.len());
+        for (a, b) in full.rules().iter().zip(shipped.rules()) {
+            assert!(b.def.tests.is_empty());
+            let mut a = a.def.clone();
+            a.tests.clear();
+            assert_eq!(format!("{a:?}"), format!("{:?}", b.def));
+        }
+        assert!(!EMBEDDED_DEFAULT.contains("event:"));
     }
 }

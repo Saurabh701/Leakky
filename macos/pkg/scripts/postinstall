@@ -34,11 +34,16 @@ install -d -o root -g wheel -m 755 "/Library/Application Support/Leakky/rules"
 install -o root -g wheel -m 644 /usr/local/libexec/leakky/rules/*.yaml \
   "/Library/Application Support/Leakky/rules/"
 
-# The `leakky` Terminal command, unless something else has that name
-[ -d /usr/local/bin ] || install -d -o root -g wheel -m 755 /usr/local/bin
-if [ -L /usr/local/bin/leakky ] || [ ! -e /usr/local/bin/leakky ]; then
+# The `leakky` Terminal command, unless something else has that name. Not in a
+# folder other programs can change (some old Homebrew setups): people run it
+# with sudo, so a swapped link would get root. Keep in step with install.sh.
+if ! bad=$("$(dirname "$0")/unsafe-folder" /usr/local/bin) || [ -n "$bad" ]; then
+  if [ -L /usr/local/bin/leakky ]; then rm -f /usr/local/bin/leakky; fi
+  echo "Other programs can change /usr/local/bin, so there is no short command. Use: sudo /usr/local/libexec/leakky/leakky"
+elif [ -L /usr/local/bin/leakky ] || [ ! -e /usr/local/bin/leakky ]; then
+  [ -d /usr/local/bin ] || install -d -o root -g wheel -m 755 /usr/local/bin
   ln -sfn /usr/local/libexec/leakky/leakky /usr/local/bin/leakky
-fi
+fi # end of the command
 
 /usr/local/libexec/leakky/start-monitor.sh
 

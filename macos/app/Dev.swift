@@ -97,6 +97,10 @@ enum DevHooks {
         _ = await js("localStorage.setItem('lk.session', 'old'); location.reload(); return 1")
         await sleep(1)
         check("a sign-in saved by 0.1.0 is deleted on opening", await js("return localStorage.getItem('lk.session') === null") as? Bool == true)
+        app.canNotify = false
+        app.refresh()
+        await sleep(0.5)
+        check("no warning about notifications while signed out", await js("return !$('no-notify').hidden && !$('pages').hidden") as? Bool == false)
         app.check()
         await sleep(0.3)
         check("the menu bar offers sign-in", app.statusLine.title == "Sign in to see alerts" && !app.signInItem.isHidden, app.statusLine.title)
@@ -111,6 +115,14 @@ enum DevHooks {
         await sleep(0.5)
         app.check()
         await sleep(0.5)
+        let warned = await js("return $('no-notify').hidden ? '' : $('no-notify').textContent") as? String ?? ""
+        check("it says when macOS blocks notifications", warned.contains("isn't letting Leakky notify you") && warned.contains("Allow notifications…"), warned)
+        app.canNotify = true
+        app.check()
+        await sleep(0.4)
+        check("the warning goes away once they're allowed", await js("return $('no-notify').hidden") as? Bool == true)
+        _ = await js("appFolder('/Users/x/Documents/My taxes'); return 1")
+        check("a chosen folder reaches the page", await js("return $('decoy-where').value + ' ' + $('decoy-folder').value") as? String == "other ~/Documents/My taxes")
         check("menu bar says what Home says", app.statusLine.title == "Act now" && app.signInItem.isHidden, app.statusLine.title)
         let story = await js("return location.hash + ' ' + (document.querySelector('#story .story-title')?.textContent || '')") as? String ?? ""
         check("the alert is shown after signing in", story.hasPrefix("#/alerts/3 ") && story.count > 12, story)

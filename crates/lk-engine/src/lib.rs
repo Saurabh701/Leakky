@@ -14,7 +14,7 @@ pub mod score;
 use attribution::{subject_pid, ActorResolver, ProcessTable};
 use baseline::{endpoint_key, Baselines, Feature};
 use correlator::{Correlator, CorrelatorConfig};
-use lk_schema::{Actor, Event, EventKind, Finding, TsMs};
+use lk_schema::{Actor, Event, EventKind, Finding, Severity, TsMs};
 use rules::{fallback_actor, MatchInput, RuleSet};
 use score::RiskScores;
 
@@ -43,6 +43,18 @@ pub const KIND_NAMES: &[&str] = &[
     "sensor_health",
     "hostname_seen",
 ];
+
+/// A program opened a decoy: a fake secret nothing has a reason to open.
+pub const DECOY_RULE: &str = "LK-DECOY-001";
+
+/// How a decoy's path is compared. The usual Mac volume ignores case, and the
+/// same file can be named through the data volume's own mount point.
+fn decoy_key(path: &str) -> String {
+    path.strip_prefix("/System/Volumes/Data")
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or(path)
+        .to_lowercase()
+}
 
 /// Web browsers: a browser's bundle id *and* the developer that signed it.
 /// A bundle id alone is just a line in Info.plist that any app can copy, and
@@ -291,6 +303,10 @@ pub struct Engine {
     last_gc: TsMs,
     /// MCP servers reported by the inventory sensor, keyed by (client, name, config path).
     mcp: std::collections::BTreeMap<(String, String, String), attribution::McpServerSpec>,
+    /// Paths of the user's decoys, as [`decoy_key`]s.
+    decoys: std::collections::HashSet<String>,
+    /// The `leakky` program itself, whose `decoys` commands may open them.
+    own_exe: Option<String>,
 }
 
 impl Engine {
@@ -305,7 +321,54 @@ impl Engine {
             cfg,
             last_gc: 0,
             mcp: Default::default(),
+            decoys: Default::default(),
+            own_exe: None,
         }
+    }
+
+    /// Replace the list of decoys. `own_exe` is Leakky's own program: its
+    /// `decoys` commands open decoys and change the list in Leakky's data
+    /// folder, which isn't worth an alert.
+    pub fn set_decoys<S: AsRef<str>>(
+        &mut self,
+        paths: impl IntoIterator<Item = S>,
+        own_exe: Option<String>,
+    ) {
+        self.decoys = paths.into_iter().map(|p| decoy_key(p.as_ref())).collect();
+        self.own_exe = own_exe;
+    }
+
+    /// Which decoy this event opens, if it opens one.
+    pub fn decoy_opened(&self, ev: &Event) -> Option<String> {
+        let EventKind::FileOpen { path, .. } = &ev.kind else {
+            return None;
+        };
+        if self.decoys.is_empty() {
+            return None;
+        }
+        Some(decoy_key(path)).filter(|k| self.decoys.contains(k))
+    }
+
+    fn opens_decoy(&self, ev: &Event) -> bool {
+        self.decoy_opened(ev).is_some()
+    }
+
+    /// `leakky decoys …` itself: by program and command, so running another
+    /// Leakky command on a decoy still counts.
+    fn is_own(&self, ev: &Event) -> bool {
+        let p = self.table.get(ev.process.pid);
+        let exe = p
+            .and_then(|p| p.exe.as_deref())
+            .or(ev.process.exe.as_deref());
+        let args = p.map_or(&ev.process.args, |p| &p.args);
+        self.own_exe.is_some()
+            && exe == self.own_exe.as_deref()
+            && args.get(1).is_some_and(|a| a == "decoys")
+    }
+
+    /// Does this finding involve a decoy? Its details then stay out of logs.
+    pub fn about_decoy(&self, f: &Finding) -> bool {
+        f.rule_id == DECOY_RULE || f.steps.iter().any(|e| self.opens_decoy(e))
     }
 
     /// Keep the resolver's MCP list in sync with the inventory sensor.
@@ -346,13 +409,17 @@ impl Engine {
     ///   tcc_modify from a /System daemon would blind us to T5).
     /// - Other kinds are kept only if some enabled rule could match them.
     /// - File and local-IPC events from Apple daemons are dropped, and the
-    ///   rest only if a rule's path glob could match.
+    ///   rest only if a rule's path glob could match or it's a decoy.
     fn wanted(&self, ev: &Event) -> bool {
         let kind = kind_name(&ev.kind);
         if ALWAYS_KEEP.contains(&kind) {
             return true;
         }
-        if !self.rules.kind_of_interest(kind) {
+        if kind.starts_with("file_") && self.is_own(ev) {
+            return false;
+        }
+        let decoy = self.opens_decoy(ev);
+        if !decoy && !self.rules.kind_of_interest(kind) {
             return false;
         }
         let paths = rules::event_paths(&ev.kind);
@@ -372,7 +439,9 @@ impl Engine {
         }) {
             return false;
         }
-        kind == "process_access" || paths.iter().any(|p| self.rules.path_of_interest(kind, p))
+        decoy
+            || kind == "process_access"
+            || paths.iter().any(|p| self.rules.path_of_interest(kind, p))
     }
 
     pub fn process(&mut self, mut ev: Event) -> Processed {
@@ -452,7 +521,29 @@ impl Engine {
             attribution: attribution.as_ref(),
             remote_is_new,
         };
-        let mut findings = self.rules.evaluate(&input);
+        // A decoy says more than any rule about the kind of file it looks
+        // like, so it replaces those: one alert for one event.
+        let mut findings = if self.opens_decoy(&ev) {
+            vec![Finding {
+                rule_id: DECOY_RULE.into(),
+                title: "A program opened one of your decoys".into(),
+                severity: Severity::Critical,
+                ts: ev.ts,
+                actor: actor.clone(),
+                confidence,
+                // Not the path: this text also goes to the log.
+                detail: format!(
+                    "{}[{pid}] opened a decoy",
+                    ev.process.exe.as_deref().unwrap_or("a program")
+                ),
+                // Arms "read a secret, then uploaded it" (LK-SEQ-001).
+                tags: vec!["decoy".into(), "credential-access".into()],
+                event_ids: vec![],
+                steps: vec![],
+            }]
+        } else {
+            self.rules.evaluate(&input)
+        };
         let (subject_exe, subject_args) = {
             let s = input.subject();
             (s.exe.map(str::to_owned), s.args.to_vec())
@@ -517,7 +608,7 @@ impl Engine {
 mod tests {
     use super::*;
     use attribution::ActorsConfig;
-    use lk_schema::{FileAccess, ProcessRef, Severity, Source, SCHEMA_VERSION};
+    use lk_schema::{FileAccess, ProcessRef, Source, SCHEMA_VERSION};
 
     fn engine() -> Engine {
         let rules = RuleSet::from_sources(&[(
@@ -709,6 +800,116 @@ mod tests {
         assert_eq!(p.findings[0].severity, Severity::High);
         assert!(p.event.attribution.is_some());
         assert!(e.scores.get("bin:/bin/cat", 1) > 0.0);
+    }
+
+    const DECOY: &str = "/Users/a/.aws/credentials";
+    const OWN: &str = "/usr/local/libexec/leakky/leakky";
+
+    fn with_decoy(path: &str) -> Engine {
+        let mut e = engine();
+        e.set_decoys([path], Some(OWN.into()));
+        e
+    }
+
+    fn ids(p: &Processed) -> Vec<&str> {
+        p.findings.iter().map(|f| f.rule_id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_decoy_replaces_the_normal_file_alert() {
+        // CRED matches this path too: still one alert.
+        let mut e = with_decoy(DECOY);
+        let p = e.process(open("/bin/cat", DECOY));
+        assert_eq!(ids(&p), [DECOY_RULE]);
+        let f = &p.findings[0];
+        assert_eq!(f.severity, Severity::Critical);
+        assert!(!f.detail.contains(".aws"), "{}", f.detail);
+        assert!(e.about_decoy(f));
+        // off the list again, it's an ordinary file
+        e.set_decoys(Vec::<String>::new(), None);
+        assert_eq!(ids(&e.process(open("/bin/cat", DECOY))), ["CRED"]);
+    }
+
+    #[test]
+    fn a_decoy_needs_no_rule_and_an_exact_path() {
+        let path = "/Users/a/.ssh/old-server.pem";
+        let rules = RuleSet::from_sources(&[]).unwrap();
+        let resolver = ActorResolver::new(&ActorsConfig::default()).unwrap();
+        let mut e = Engine::new(EngineConfig::default(), rules, resolver);
+        e.set_decoys([path], None);
+        for same in [
+            path.to_owned(),
+            path.to_uppercase().replace("/USERS/", "/Users/"),
+            format!("/System/Volumes/Data{path}"),
+        ] {
+            assert_eq!(ids(&e.process(open("/bin/cat", &same))), [DECOY_RULE]);
+        }
+        for other in [
+            "/Users/a/.ssh",
+            "/Users/a/.ssh/old-server.pem.bak",
+            "/Users/b/.ssh/old-server.pem",
+        ] {
+            assert!(!e.process(open("/bin/cat", other)).keep, "{other}");
+        }
+    }
+
+    #[test]
+    fn apple_services_and_leakkys_own_decoy_commands_do_not_count() {
+        let mut e = with_decoy(DECOY);
+        assert!(!e.process(open("/System/Library/mds", DECOY)).keep);
+        let by = |exe: &str, args: &[&str]| {
+            let mut ev = open(exe, DECOY);
+            ev.process.args = args.iter().map(|a| a.to_string()).collect();
+            ev
+        };
+        let hit = |ev: Event| {
+            let mut e = with_decoy(DECOY);
+            ids(&e.process(ev)).contains(&DECOY_RULE)
+        };
+        assert!(!hit(by(OWN, &["leakky", "decoys", "helper"])));
+        assert!(hit(by(OWN, &["leakky", "export", DECOY])));
+        assert!(hit(by("/tmp/leakky", &["leakky", "decoys", "helper"])));
+        // Saving the list in Leakky's own folder isn't tampering either.
+        let saves = |args: &[&str]| {
+            let rules = RuleSet::from_sources(&[(
+                "t.yaml".into(),
+                "- {id: SELF, title: t, severity: high, when: {kind: file_create, path_glob: \"/Library/Application Support/Leakky/**\"}}".into(),
+            )])
+            .unwrap();
+            let resolver = ActorResolver::new(&ActorsConfig::default()).unwrap();
+            let mut e = Engine::new(EngineConfig::default(), rules, resolver);
+            e.set_decoys(Vec::<String>::new(), Some(OWN.into()));
+            let mut ev = by(OWN, args);
+            ev.kind = EventKind::FileCreate {
+                path: "/Library/Application Support/Leakky/decoys.json".into(),
+            };
+            e.process(ev).findings.len()
+        };
+        assert_eq!(saves(&["leakky", "decoys", "add"]), 0);
+        assert_eq!(saves(&["leakky", "export"]), 1);
+    }
+
+    #[test]
+    fn a_decoy_read_then_an_upload_is_a_leak() {
+        let mut e = with_decoy(DECOY);
+        let sent = |ts| Event {
+            ts,
+            kind: EventKind::NetBytes {
+                bytes_in: 0,
+                bytes_out: 5000,
+                interval_ms: 1000,
+            },
+            ..open("/usr/bin/curl", "/unused")
+        };
+        assert_eq!(ids(&e.process(open("/usr/bin/curl", DECOY))), [DECOY_RULE]);
+        let mut found = vec![];
+        let mut c = conn(5, "/usr/bin/curl", None, "203.0.113.9:443", None);
+        c.ts = 1000;
+        for ev in [c, sent(1500)] {
+            found.extend(e.process(ev).findings);
+        }
+        let seq = found.iter().find(|f| f.rule_id == "LK-SEQ-001").unwrap();
+        assert!(e.about_decoy(seq), "its details stay out of the log too");
     }
 
     #[test]

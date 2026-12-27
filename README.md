@@ -135,7 +135,7 @@ macos/build-pkg.sh      # prints where it put Leakky-<version>.pkg; open that fi
 3. Follow the **Full Disk Access** steps on the page. After every update, switch that access off
    and on again: macOS ties it to the exact build.
 4. **Allow** notifications from Leakky when macOS asks. Clicking one then opens that alert. If you
-   don't, alerts still appear, but under Script Editor's name, and a click opens that instead.
+   don't, nothing pops up: alerts are only listed in Leakky, which reminds you about it.
 
 You sign in again after quitting the app, after each restart, and at least every 7 days. Until you
 do, the menu bar says "Sign in to see alerts"; the monitoring and the desktop notifications work without it. To remove
@@ -213,6 +213,7 @@ what makes `replay` and the tests deterministic. Design details are in
 | `leakky replay FILE` | Run the engine over recorded events (`--json`, `--db`, `--min-severity`) |
 | `leakky ui --serve --db FILE` | Browse a database without the daemon |
 | `leakky export FILE` / `--alert ID` | Write a scrubbed trace for a bug report to stdout (`--keep-paths`, `--keep-network`) |
+| `sudo leakky decoys add` / `list` / `remove` | Plant fake secrets that alert you when a program opens one |
 | `leakky rules check` | Validate rules and run their built-in tests |
 | `leakky run` | The daemon itself (`--notify`, `--all-users`, `--no-ui`, `--ui-port`, `--sample-raw`) |
 
@@ -294,6 +295,28 @@ A little. For its first 7 days Leakky learns what each program normally does; th
 kept out of the main alert list. Expect a few real alerts that turn out to be expected
 behaviour: dismiss them, or mark them "normal for this app".
 
+**What are decoys?**
+Fake secrets you plant yourself. Nothing on your Mac needs them, so a program that opens one is
+looking through your files, and you get an "Act now" alert. They're off until you add one, in the
+app's **Decoys** tab (it asks for your password) or in Terminal:
+
+```sh
+sudo leakky decoys add                # a fake SSH key (or: passwords, bank-details, wallet-backup, …)
+sudo leakky decoys add passwords --folder "Documents/My taxes"
+sudo leakky decoys list
+sudo leakky decoys remove 1           # or --all; a file that changed since is left alone
+```
+
+Leakky makes up an ordinary-looking name (`--choose-name` asks you for one) and random contents that
+work nowhere. The file can go anywhere in your home folder except `~/Library`, git projects (it could
+get published) and folders copied to the cloud (Leakky can't watch your other devices). It never
+replaces anything. Its dates are the real ones, so it looks like any
+file you just made. The list of decoys is readable only with your password, and notifications and
+`sudo leakky export` leave the names out. A program running as you can still see the files, just not
+which are fake. Backup, search or antivirus programs may set one off: mark those "normal". Leakky
+doesn't count Apple's own services and apps (Spotlight, Finder, TextEdit), and can't see a file being
+duplicated without being opened.
+
 **How do I report a bug without sharing my data?**
 `leakky export` writes a scrubbed trace that `leakky replay` runs, so a maintainer can see the
 same alerts without seeing your Mac:
@@ -339,7 +362,7 @@ much as what it detects. These are the controls it has (described, not audited):
 - 🤐 **Private by default.** The database is root-only, and common forms of passwords and tokens in
   command lines are redacted before storage. It records *which* files programs open, never what's in them; the only
   files it reads itself are its inputs (extension manifests, MCP configs, launch items, permission
-  settings). To name network destinations it reads two things locally: DNS answers and the
+  settings, and a decoy before it deletes it). To name network destinations it reads two things locally: DNS answers and the
   website name at the start of secure connections. Those names stay in memory; a name is saved
   only as part of a flagged connection. New destinations are remembered by address block, never
   by name, and web browsers get no "new site" notes, so the database never becomes a browsing history. Only the user at the screen is watched

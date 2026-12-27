@@ -12,6 +12,7 @@ const ICONS = {
   alerts: ["M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15z", "M10 21h4"],
   apps: ["M4 4h6v6H4z", "M14 4h6v6h-6z", "M4 14h6v6H4z", "M14 14h6v6h-6z"],
   activity: ["M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16", "M12 8v4.5l3 2"],
+  decoys: ["M15 7v7a4.5 4.5 0 0 1-9 0v-3.5l3 3", "M15 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4"], // a hook
   settings: ["M4 7h9", "M17 7h3", "M15 5v4", "M4 12h3", "M11 12h9", "M9 10v4", "M4 17h8", "M16 17h4", "M14 15v4"],
   eye: ["M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12", "M12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6"],
   eyeOff: ["M4 4l16 16", "M9.5 5.9A9.6 9.6 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a17 17 0 0 1-3 3.7", "M6 7.7A16 16 0 0 0 2.5 12S6 18.5 12 18.5a9 9 0 0 0 4-.9"],
@@ -53,7 +54,7 @@ function kindIcon(key) {
 
 // ---------------------------------------------------------------------------
 // Pages: #/home, #/alerts, #/alerts/12, #/apps, #/apps/<program>,
-// #/activity, #/settings
+// #/activity, #/decoys, #/settings
 // ---------------------------------------------------------------------------
 
 const PAGES = [
@@ -61,8 +62,12 @@ const PAGES = [
   ["alerts", "Alerts"],
   ["apps", "Apps"],
   ["activity", "Activity"],
+  ["decoys", "Decoys"],
   ["settings", "Settings"],
 ];
+
+/** Pages whose list is only asked for while they're open. */
+const LOADS = ["apps", "activity", "decoys"];
 
 /** { page, id: alert number, key: program } from the address bar. */
 function route() {
@@ -118,10 +123,11 @@ function onRoute() {
   closeDrawer();
   showPage();
   if (page === "alerts" && id != null && state.data) state.alertTab = tabOf(state.data, id) || state.alertTab;
+  if (!samePage) state.decoys = null; // seen again only if you may still see it
   if (!state.data) return;
   paint();
-  // Apps and Activity load their lists when they're opened.
-  if (!samePage && (page === "apps" || page === "activity")) refresh();
+  // These load their lists when they're opened.
+  if (!samePage && LOADS.includes(page)) refresh();
   // Choosing from the list beside the story keeps your place in the list.
   if (samePage && WIDE.matches && (id != null || key != null)) return;
   window.scrollTo(0, 0);
@@ -260,6 +266,7 @@ function wireShell() {
   for (const el of document.querySelectorAll("[data-icon]")) el.prepend(icon(el.dataset.icon));
   WIDE.addEventListener("change", () => paint());
   renderNav();
+  wireDecoys();
   $("help-btn").prepend(icon("help"));
   $("side-note").prepend(icon("lock"));
   $("blur-btn").addEventListener("click", () => setBlur(!blurOn()));

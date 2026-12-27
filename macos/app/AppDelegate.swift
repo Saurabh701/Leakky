@@ -25,6 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     /// Page to go to once the dashboard has opened.
     private var goTo: String?
     private(set) var lastAnswer = Date()
+    /// Until macOS has answered, assume so: no warning without a reason.
+    var canNotify = true
     /// Longer than two refreshes with the window closed.
     static let staleAfter: TimeInterval = 90
     /// Where the page comes from. Only the test build can change it.
@@ -211,6 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         guard verifyOwner else { return apply(.leakky) }
         guard !checking else { return }
         checking = true
+        updateCanNotify()
         DispatchQueue.global(qos: .userInitiated).async {
             let owner = Monitor.owner()
             let watching = owner == .nobody && Monitor.isWatching()
@@ -224,7 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     /// Have the page fetch the latest and say what the menu bar should show.
     func refresh() {
         checkStale()
-        web.callAsyncJavaScript("return await appTick()", arguments: [:], in: nil, in: .page) { [weak self] r in
+        web.callAsyncJavaScript("return await appTick(canNotify)", arguments: ["canNotify": canNotify], in: nil, in: .page) { [weak self] r in
             guard let self, self.loaded, case .success(let value) = r, let s = value as? [String: Any],
                   let title = s["title"] as? String else { return }
             self.lastAnswer = Date()
@@ -307,9 +310,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case "sign-in": signIn()
         case "open-access":
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
+        case "allow-notifications": allowNotifications()
+        case "choose-folder": chooseFolder()
         case "reveal":
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Monitor.binary)])
         default: break
+        }
+    }
+
+    /// For a decoy. The page gets the path as data; the monitor checks it.
+    private func chooseFolder() {
+        let p = NSOpenPanel()
+        (p.canChooseDirectories, p.canChooseFiles, p.canCreateDirectories) = (true, false, false)
+        p.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+        p.prompt = "Choose"
+        p.message = "Where should the decoy go?"
+        p.beginSheetModal(for: window) { [weak self] r in
+            guard r == .OK, let path = p.url?.path else { return }
+            self?.web.callAsyncJavaScript("appFolder(path)", arguments: ["path": path], in: nil, in: .page)
         }
     }
 

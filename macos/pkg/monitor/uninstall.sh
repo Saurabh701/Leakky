@@ -10,6 +10,12 @@ if [ "$(id -u)" != 0 ]; then echo "Run this with sudo." >&2; exit 1; fi
 
 launchctl bootout system/dev.leakky.daemon 2>/dev/null
 rm -f /Library/LaunchDaemons/dev.leakky.daemon.plist
+# Fake secrets the user planted: deleted unless changed since. Before the
+# program and the list of them go.
+if [ -e "/Library/Application Support/Leakky/decoys.json" ]; then
+  /usr/local/libexec/leakky/leakky decoys remove --all || \
+    echo "Some decoys (fake secret files) are still there. They do nothing and are safe to delete." >&2
+fi
 [ -L /usr/local/bin/leakky ] && rm -f /usr/local/bin/leakky
 rm -rf /Applications/Leakky.app
 if id -u _leakky >/dev/null 2>&1; then

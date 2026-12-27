@@ -229,6 +229,18 @@ fn watched_process(uid: Option<u32>, console: Option<u32>) -> bool {
     }
 }
 
+/// Watch the decoys now on the list, if it changed. A list that can't be read
+/// leaves the ones already watched as they are.
+fn load_decoys(w: &mut crate::decoys::Watcher, engine: &mut Engine, own_exe: &Option<String>) {
+    match w.changed() {
+        Some(Ok(paths)) => engine.set_decoys(paths, own_exe.clone()),
+        Some(Err(e)) => {
+            tracing::warn!(error = %format!("{e:#}"), "can't read the list of decoys")
+        }
+        None => {}
+    }
+}
+
 /// The signals that stop the daemon cleanly, and how each is recorded in
 /// the run state (shown as "Leakky was not running" at the next start).
 struct StopSignals {
@@ -333,6 +345,12 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
     for p in &snapshot {
         engine.table.upsert(p, start);
     }
+    let own_exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let mut decoys = crate::decoys::Watcher::new(data_dir);
+    load_decoys(&mut decoys, &mut engine, &own_exe);
     let mut pl = Pipeline::new(engine, store);
     let nb = pl.load_baselines()?;
     // Bring the database within its 60 MB budget before watching (an older
@@ -510,6 +528,7 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                         bundles.ensure(&mut pl.engine.resolver, exe);
                     }
                 }
+                let decoy = pl.engine.decoy_opened(&ev);
                 // A store error (e.g. disk full) must not stop monitoring:
                 // that would let anything that fills the disk switch us off.
                 let h = match pl.handle(ev) {
@@ -537,14 +556,19 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
                 };
                 let chain: Vec<String> = h.attribution.iter().flat_map(|a| a.chain.iter().map(short)).collect();
                 for (f, rec) in h.findings {
-                    let detail = redact_str(&f.detail);
+                    // Which files are decoys stays out of the log.
+                    let detail = if pl.engine.about_decoy(&f) {
+                        "a decoy was opened (see the dashboard)".into()
+                    } else {
+                        redact_str(&f.detail)
+                    };
                     let chain = chain.join(" ← ");
                     // The notifier sees every finding (it logs muted and
                     // repeat skips itself). Who's at the screen is read now,
                     // not from the 10 s tick: after a fast user switch, a
                     // stale uid would show the alert to the previous user.
                     let at_screen = lk_sensors::console_uid();
-                    if let Some(n) = notifier.on_finding(&f, &rec, &titles, now_ms(), at_screen.is_some()) {
+                    if let Some(n) = notifier.on_finding(&f, &rec, decoy.as_deref().filter(|_| f.rule_id == lk_engine::DECOY_RULE), &titles, now_ms(), at_screen.is_some()) {
                         if let Some(uid) = at_screen {
                             crate::notify::send(n, uid);
                         }
@@ -638,6 +662,7 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
             }
             _ = health_tick.tick() => {
                 let now = now_ms();
+                load_decoys(&mut decoys, &mut pl.engine, &own_exe);
                 let at_screen = lk_sensors::console_uid();
                 if let (Some(n), Some(uid)) = (notifier.flush(now, at_screen.is_some()), at_screen) {
                     crate::notify::send(n, uid);

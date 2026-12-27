@@ -5,17 +5,19 @@
 //! it over the child's stdin/stdout (one JSON message per line):
 //!
 //! ```text
-//!   root daemon ──Init, Nonce, Live, StatusResult──▶ dashboard (_leakky)
-//!               ◀──Ready, BindFailed, SetStatus────
+//!   root daemon ──Init, Nonce, Live, StatusResult, DecoysResult──▶ dashboard (_leakky)
+//!               ◀──Ready, BindFailed, SetStatus, Decoys───────────
 //! ```
 //!
 //! The dashboard can read the DB (group `_leakky`, 0640) and nothing else
 //! in the data directory: not the token file, snapshots, run state, raw
-//! samples or the control socket. Its only way to change anything is
+//! samples or the control socket. Its only ways to change anything are
 //! `SetStatus` (Dismiss / Mute / Undo), which the daemon validates, applies
-//! and records in the audit log. A bug in the web server or its libraries is
+//! and records in the audit log, and `Decoys`, which the daemon answers only
+//! if it issued a sign-in in the last 15 minutes itself. A bug in the web server or its libraries is
 //! therefore a `_leakky` bug, not a root bug.
 
+use crate::decoys;
 use crate::ui::{self, LiveStats, UiState, Writer};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -24,7 +26,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
@@ -55,6 +57,20 @@ pub enum ToDash {
         muted_until: Option<i64>,
         error: Option<String>,
     },
+    DecoysResult {
+        req: u64,
+        /// The answer (see `decoys::answer`), or why there is none.
+        answer: Result<Value, DecoysError>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecoysError {
+    /// The daemon hasn't issued a sign-in recently.
+    NotFresh,
+    /// In words, for the user.
+    Failed(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -73,6 +89,10 @@ pub enum FromDash {
         days: u32,
         client: String,
     },
+    Decoys {
+        req: u64,
+        ask: decoys::Ask,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -81,14 +101,29 @@ pub enum FromDash {
 
 type Reply = (Vec<i64>, Option<i64>, Option<String>);
 
-/// The dashboard's handle for asking the daemon to change alert status.
+/// The dashboard's handle for asking the daemon to change something.
 pub struct DaemonLink {
     out: mpsc::UnboundedSender<FromDash>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
+    decoys: Mutex<HashMap<u64, oneshot::Sender<Result<Value, DecoysError>>>>,
     next: AtomicU64,
 }
 
 impl DaemonLink {
+    pub async fn decoys(&self, ask: decoys::Ask) -> Result<Value, DecoysError> {
+        let failed = |s: &str| DecoysError::Failed(s.into());
+        let req = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.decoys.lock().unwrap().insert(req, tx);
+        let sent = self.out.send(FromDash::Decoys { req, ask });
+        let reply = tokio::time::timeout(Duration::from_secs(10), rx).await;
+        self.decoys.lock().unwrap().remove(&req);
+        sent.map_err(|_| failed("Leakky's monitor is gone"))?;
+        reply
+            .map_err(|_| failed("Leakky's monitor didn't answer"))?
+            .map_err(|_| failed("Leakky's monitor is gone"))?
+    }
+
     pub async fn set_status(
         &self,
         ids: Vec<i64>,
@@ -173,6 +208,7 @@ pub async fn run_child(drop_to: Option<(u32, u32)>) -> Result<()> {
     let link = DaemonLink {
         out: out_tx.clone(),
         pending: Mutex::default(),
+        decoys: Mutex::default(),
         next: AtomicU64::new(1),
     };
     let st = UiState::with_writer(
@@ -222,6 +258,13 @@ pub async fn run_child(drop_to: Option<(u32, u32)>) -> Result<()> {
                     link.answer(req, (changed, muted_until, error));
                 }
             }
+            Ok(ToDash::DecoysResult { req, answer }) => {
+                if let Writer::Daemon(link) = &st.writer {
+                    if let Some(tx) = link.decoys.lock().unwrap().remove(&req) {
+                        let _ = tx.send(answer);
+                    }
+                }
+            }
             Ok(ToDash::Init { .. }) | Err(_) => {}
         }
     }
@@ -247,6 +290,15 @@ pub struct Supervisor {
     status: Mutex<DashStatus>,
     /// Sender into the current child's stdin.
     to_child: Mutex<Option<mpsc::UnboundedSender<ToDash>>>,
+    /// When this daemon last issued a sign-in.
+    signed_in: Mutex<Option<Instant>>,
+}
+
+/// Is a sign-in issued at `at` recent enough for decoys? The dashboard checks
+/// the session itself; this is so that a bug there isn't enough. A sign-in
+/// code can be used for a minute after it's issued.
+fn recent(at: Option<Instant>) -> bool {
+    at.is_some_and(|t| t.elapsed() < ui::FRESH_SIGNIN + Duration::from_secs(60))
 }
 
 /// uid and gid of `_leakky`, if the account exists (and isn't root).
@@ -311,6 +363,7 @@ impl Supervisor {
                 ..Default::default()
             }),
             to_child: Mutex::new(None),
+            signed_in: Mutex::new(None),
         });
         let s2 = sup.clone();
         tokio::spawn(async move {
@@ -429,6 +482,7 @@ impl Supervisor {
                             if cfg.open_browser && !*opened {
                                 *opened = true;
                                 let n = ui::random_hex(16).unwrap_or_default();
+                                *self.signed_in.lock().unwrap() = Some(Instant::now());
                                 let _ = tx.send(ToDash::Nonce { nonce: n.clone() });
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                                 let url = format!("http://127.0.0.1:{port}/#nonce={n}");
@@ -459,6 +513,10 @@ impl Supervisor {
                             }
                             let _ = tx.send(ToDash::StatusResult { req, changed, muted_until: until, error });
                         }
+                        FromDash::Decoys { req, ask } => {
+                            let answer = self.decoys(&cfg.db, ask).await;
+                            let _ = tx.send(ToDash::DecoysResult { req, answer });
+                        }
                     }
                 }
             }
@@ -466,6 +524,23 @@ impl Supervisor {
         pump.abort();
         let _ = child.kill().await;
         why
+    }
+
+    /// One at a time, so a misbehaving dashboard can't pile up helpers.
+    async fn decoys(&self, db: &Path, ask: decoys::Ask) -> Result<Value, DecoysError> {
+        if !recent(*self.signed_in.lock().unwrap()) {
+            return Err(DecoysError::NotFresh);
+        }
+        if ask != decoys::Ask::List {
+            // Not which file: that stays out of the log.
+            tracing::warn!("decoys changed from dashboard");
+        }
+        let dir = db.parent().unwrap_or(Path::new("/")).to_owned();
+        match tokio::task::spawn_blocking(move || decoys::answer(&dir, &ask)).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(DecoysError::Failed(format!("{e:#}"))),
+            Err(_) => Err(DecoysError::Failed("something went wrong".into())),
+        }
     }
 
     /// For `sudo leakky ui`: a fresh nonce plus where to find the dashboard.
@@ -483,6 +558,7 @@ impl Supervisor {
         if tx.send(ToDash::Nonce { nonce: n.clone() }).is_err() {
             return json!({"ok": false, "error": "the dashboard is restarting"});
         }
+        *self.signed_in.lock().unwrap() = Some(Instant::now());
         json!({"ok": true, "nonce": n, "port": port, "pid": pid})
     }
 }
@@ -601,6 +677,40 @@ mod tests {
             serde_json::from_str::<FromDash>(&s).unwrap(),
             FromDash::SetStatus { req: 7, .. }
         ));
+    }
+
+    /// The daemon doesn't take the dashboard's word for a recent sign-in.
+    #[tokio::test]
+    async fn decoys_need_a_signin_the_daemon_issued() {
+        let sup = Supervisor {
+            status: Mutex::default(),
+            to_child: Mutex::new(None),
+            signed_in: Mutex::new(None),
+        };
+        let db = std::env::temp_dir().join("lk-no-such-folder/t.db");
+        let ask = || sup.decoys(&db, decoys::Ask::List);
+        assert_eq!(ask().await, Err(DecoysError::NotFresh));
+        *sup.signed_in.lock().unwrap() =
+            Instant::now().checked_sub(ui::FRESH_SIGNIN + Duration::from_secs(61));
+        assert_eq!(ask().await, Err(DecoysError::NotFresh));
+        *sup.signed_in.lock().unwrap() = Some(Instant::now());
+        // Past that check, this folder isn't one to trust.
+        assert!(matches!(ask().await, Err(DecoysError::Failed(_))));
+
+        let m = ToDash::DecoysResult {
+            req: 1,
+            answer: Err(DecoysError::NotFresh),
+        };
+        let s = serde_json::to_string(&m).unwrap();
+        assert!(matches!(
+            serde_json::from_str(&s).unwrap(),
+            ToDash::DecoysResult {
+                req: 1,
+                answer: Err(DecoysError::NotFresh)
+            }
+        ));
+        let bad = r#"{"type":"decoys","req":1,"ask":{"do":"add","kind":"ssh_key","name":null,"home":"/"}}"#;
+        assert!(serde_json::from_str::<FromDash>(bad).is_err());
     }
 
     #[test]

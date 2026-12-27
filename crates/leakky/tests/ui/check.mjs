@@ -87,7 +87,7 @@ try {
   const alert = await run("state.data.attention[0].id");
   for (const width of [1440, 1000, 760, 390]) {
     await size(width, 900);
-    for (const p of ["home", "alerts", `alerts/${alert}`, "apps", "activity", "settings"]) {
+    for (const p of ["home", "alerts", `alerts/${alert}`, "apps", "activity", "decoys", "settings"]) {
       await run(`location.hash = "#/${p}"`);
       await sleep(120);
       const over = await run("document.documentElement.scrollWidth - innerWidth");
@@ -116,11 +116,19 @@ try {
       await run(`setTheme("${theme}")`);
       for (const [w, height, label] of [[1440, 900, ""], [390, 844, "-phone"]]) {
         await size(w, height, 2);
-        for (const p of ["home", `alerts/${leak}`, "apps", "activity", "settings"]) {
+        for (const p of ["home", `alerts/${leak}`, "apps", "activity", "decoys", "settings"]) {
           await run(`location.hash = "#/${p}"`);
           await run('state.newIds.clear(); paint(true)');
           await sleep(250);
+          // A recording has no decoys, so show what a real one looks like
+          if (p === "decoys") await run(`{ state.mode = "live"; const at = Date.now() - 86400e3;
+            state.decoys = { added: "/Users/dev/.ssh/old-nas_2019.pem", list: [
+              { path: "/Users/dev/.aws/billing-export.csv", kind: "cloud_login", planted_at: at, gone: false },
+              { path: "/Users/dev/.ssh/work_logins.txt", kind: "passwords", planted_at: at, gone: true },
+              { path: "/Users/dev/.ssh/old-nas_2019.pem", kind: "ssh_key", planted_at: at, gone: false }] };
+            renderDecoys(); }`);
           await shot(`${p.split("/")[0]}-${theme}${label}`);
+          if (p === "decoys") await run('state.mode = "viewer"');
         }
       }
     }

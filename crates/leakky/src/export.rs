@@ -16,6 +16,7 @@
 //!   `node_modules` or a dot-folder (rules and attribution need those);
 //! - website names and IP addresses, mapped consistently so "the same server
 //!   twice" stays visible (IPv4 keeps its /24 grouping, which baselines use);
+//! - the names of the user's decoys, always, if the list can be read (root);
 //! - timestamps, shifted so the trace starts at 2025-01-01 (gaps kept).
 //!
 //! Output goes to stdout only, so `sudo leakky export … > trace.ndjson`
@@ -45,6 +46,8 @@ pub enum Input<'a> {
 
 pub struct Options<'a> {
     pub input: Input<'a>,
+    /// Leakky's data folder, which has the list of decoys.
+    pub data_dir: &'a Path,
     pub keep_paths: bool,
     pub keep_network: bool,
 }
@@ -225,6 +228,8 @@ pub struct Scrubber {
     known_users: Vec<String>,
     /// Exact strings → replacement (full names, machine names), longest first.
     names: Vec<(String, String)>,
+    /// Decoys' file names → replacement, longest first.
+    decoys: Vec<(String, String)>,
     emails: HashMap<String, String>,
     /// Original website name → `site<n>.example`; longest replaced first.
     hosts: BTreeMap<String, String>,
@@ -246,6 +251,7 @@ impl Scrubber {
             users: BTreeMap::new(),
             known_users: id.users.clone(),
             names: vec![],
+            decoys: vec![],
             emails: HashMap::new(),
             hosts: BTreeMap::new(),
             v4_nets: HashMap::new(),
@@ -263,6 +269,12 @@ impl Scrubber {
             s.add_name(n, "mac");
         }
         s
+    }
+
+    /// Hide these decoys: an export is made to be shared.
+    fn hide_decoys(&mut self, paths: &[String]) {
+        self.decoys = crate::decoys::export_names(paths);
+        self.decoys.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
     }
 
     fn add_user(&mut self, u: &str) {
@@ -385,7 +397,11 @@ impl Scrubber {
     /// `command`: the string is (part of) a command line, so relative paths
     /// in it are the user's file names too.
     fn scrub_text(&mut self, s: &str, command: bool) -> String {
-        let mut out = redact_str(s).into_owned();
+        let mut out = s.to_owned();
+        for (name, fake) in &self.decoys {
+            out = replace_word(&out, name, fake, |n| self.stats.path_parts += n);
+        }
+        out = redact_str(&out).into_owned();
         out = EMAIL
             .replace_all(&out, |c: &regex::Captures| {
                 // `icon@2x.png` is a file name, not an address.
@@ -674,6 +690,7 @@ impl Scrubber {
             v.extend(self.hosts.keys().cloned());
         }
         v.extend(self.emails.keys().cloned());
+        v.extend(self.decoys.iter().map(|(n, _)| n.clone()));
         v.sort();
         v.dedup();
         v
@@ -1018,6 +1035,12 @@ pub fn run(o: Options) -> Result<bool> {
     };
     let id = Identity::local();
     let mut s = Scrubber::new(&id, o.keep_paths, o.keep_network);
+    match crate::decoys::paths(o.data_dir) {
+        Ok(p) => s.hide_decoys(&p),
+        Err(_) => eprintln!(
+            "note: if you planted decoys, this can't hide their names without root: use `sudo leakky export …`"
+        ),
+    }
     events.iter().for_each(|e| s.learn(e));
     let mut scrubbed = Vec::with_capacity(events.len());
     for e in &events {
@@ -1143,6 +1166,44 @@ mod tests {
         match &e.kind {
             EventKind::FileOpen { path, .. } => path,
             _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn decoys_are_never_named() {
+        let read = |path: &str| {
+            ev(
+                1,
+                "/bin/cat",
+                &["cat", "old-nas.pem", "--key=~/.ssh/OLD-NAS.pem"],
+                EventKind::FileOpen {
+                    path: path.into(),
+                    access: FileAccess::Read,
+                },
+            )
+        };
+        let events = [
+            read("/Users/alice/.ssh/old-nas.pem"),
+            read("/Users/alice/.ssh/id_ed25519"),
+        ];
+        for keep_paths in [false, true] {
+            let mut s = Scrubber::new(&id(), keep_paths, false);
+            s.hide_decoys(&["/Users/alice/.ssh/old-nas.pem".into()]);
+            events.iter().for_each(|e| s.learn(e));
+            let out: Vec<Event> = events.iter().map(|e| s.scrub(e).unwrap()).collect();
+            let text = serde_json::to_string(&out).unwrap();
+            assert!(!text.to_lowercase().contains("old-nas"), "{text}");
+            assert!(text.contains("/Users/dev/.ssh/decoy1.pem"), "{text}");
+            assert!(text.contains(".ssh/id_ed25519"), "{text}");
+            assert!(s.leaks(&id(), &out).is_empty());
+            // and the final check would notice one that was missed
+            assert_eq!(
+                s.leaks(&id(), &events[..1])
+                    .iter()
+                    .filter(|l| *l == "old-nas.pem")
+                    .count(),
+                1
+            );
         }
     }
 

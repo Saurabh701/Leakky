@@ -3,13 +3,15 @@
 //! - The daemon is root, and a root process can't post to the user's
 //!   Notification Centre, so Leakky.app does it as the person at the screen
 //!   (`launchctl asuser` + `sudo -u`). A click then opens the alert.
-//! - Without the app, `osascript` shows it. macOS credits that to Script
-//!   Editor, which is what a click opens.
+//! - If macOS doesn't let the app notify, nothing pops up: the app warns about
+//!   that itself. Only on a Mac without the app does `osascript` show it, which
+//!   macOS credits to Script Editor, so a click can't open the alert.
 //! - Alert text contains attacker-influenced names (programs, extensions).
 //!   It is only ever passed as data, never spliced into a script.
 //! - No file paths or other details: notifications can show on the lock
 //!   screen. Title + program name only; the dashboard has the rest.
-//! - Only a *new* alert notifies (not every repeat of it), never a muted one,
+//! - Only a *new* alert notifies (not every repeat of it, but each other decoy
+//!   a program opens does), never a muted one,
 //!   at most [`MAX_PER_WINDOW`] per [`WINDOW_MS`]; the rest are summed up in
 //!   one "N more" notification. With nobody at the screen they wait, and a
 //!   summary is shown when someone logs in.
@@ -17,7 +19,7 @@
 use lk_schema::{Actor, Finding, Severity, TsMs};
 use lk_store::Recorded;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -44,6 +46,8 @@ pub struct Notifier {
     /// Serious new alerts not shown yet (rate limit, or nobody at the screen).
     held: u32,
     held_worst: Severity,
+    /// (program, decoy) pairs already notified about.
+    decoys: HashSet<(String, String)>,
 }
 
 /// The program, in words people recognise (short version of the
@@ -100,6 +104,7 @@ impl Notifier {
             sent: VecDeque::new(),
             held: 0,
             held_worst: Severity::Info,
+            decoys: HashSet::new(),
         }
     }
 
@@ -117,11 +122,13 @@ impl Notifier {
     }
 
     /// A finding was just recorded. Returns the notification to show now, if
-    /// any; `at_screen` is whether someone is logged in to see it.
+    /// any; `at_screen` is whether someone is logged in to see it, and `decoy`
+    /// which decoy was opened, if this is about one.
     pub fn on_finding(
         &mut self,
         f: &Finding,
         rec: &Recorded,
+        decoy: Option<&str>,
         explain: &Value,
         now: TsMs,
         at_screen: bool,
@@ -131,9 +138,18 @@ impl Notifier {
             tracing::debug!(rule = %f.rule_id, severity = ?f.severity, "no desktop notification: below the --notify level");
             return None;
         }
+        // A program going through several decoys is worse than one opening the
+        // same one again, and all of it is one alert.
+        let another = !rec.muted
+            && decoy.is_some_and(|d| {
+                if self.decoys.len() >= 10_000 {
+                    self.decoys.clear();
+                }
+                self.decoys.insert((f.actor.key(), d.to_owned()))
+            });
         let skip = if rec.muted {
             Some("the alert is muted")
-        } else if !rec.new_alert {
+        } else if !rec.new_alert && !another {
             Some("it repeats an alert that is still open (dismiss it to be notified again)")
         } else {
             None
@@ -294,13 +310,15 @@ fn ask(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let mut got = [0; 6];
+    let mut got = String::new();
     file.seek(SeekFrom::Start(0))?;
-    anyhow::ensure!(
-        file.read_exact(&mut got).is_ok() && &got == b"posted",
-        "not allowed to notify, or it failed"
-    );
-    Ok(())
+    let _ = file.take(20).read_to_string(&mut got);
+    match got.trim() {
+        "posted" => Ok(()),
+        "denied" => anyhow::bail!("notifications are switched off for Leakky in System Settings"),
+        "not asked" => anyhow::bail!("nobody has allowed Leakky to notify yet"),
+        _ => anyhow::bail!("it failed"),
+    }
 }
 
 /// Shows a notification without the app; `show_with_script` feeds it.
@@ -330,15 +348,17 @@ fn show_with_script(mut c: std::process::Command, n: &Note) -> anyhow::Result<()
 pub fn send(n: Note, uid: u32) {
     std::thread::spawn(move || {
         if app_can_post(Path::new(APP)) {
+            // Not another way if this fails: a click on that would open Script
+            // Editor, and someone who said no to notifications meant it.
             match show_with_app(&n, uid) {
                 Ok(()) => {
-                    tracing::info!(subtitle = %n.subtitle, "desktop notification shown by Leakky.app");
-                    return;
+                    tracing::info!(subtitle = %n.subtitle, "desktop notification shown by Leakky.app")
                 }
                 Err(e) => {
-                    tracing::info!(error = %e, "Leakky.app didn't show the notification; using osascript")
+                    tracing::warn!(error = %e, "no desktop notification; the alert is in Leakky")
                 }
             }
+            return;
         }
         match show_with_script(script_command(uid), &n) {
             Ok(()) => tracing::info!(subtitle = %n.subtitle, "desktop notification shown"),
@@ -386,7 +406,7 @@ mod tests {
         let mut n = Notifier::new(Some(Severity::Critical));
         let e = explain();
         let note = n
-            .on_finding(&f(Severity::Critical), &rec(true, false), &e, 0, true)
+            .on_finding(&f(Severity::Critical), &rec(true, false), None, &e, 0, true)
             .unwrap();
         assert_eq!(note.title, "Leakky · Act now");
         assert_eq!(
@@ -399,29 +419,52 @@ mod tests {
             "no paths on screen"
         );
         assert!(
-            n.on_finding(&f(Severity::Critical), &rec(false, false), &e, 1, true)
-                .is_none(),
+            n.on_finding(
+                &f(Severity::Critical),
+                &rec(false, false),
+                None,
+                &e,
+                1,
+                true
+            )
+            .is_none(),
             "repeat of the same alert"
         );
         assert!(
-            n.on_finding(&f(Severity::Critical), &rec(true, true), &e, 2, true)
+            n.on_finding(&f(Severity::Critical), &rec(true, true), None, &e, 2, true)
                 .is_none(),
             "muted"
         );
         assert!(
-            n.on_finding(&f(Severity::High), &rec(true, false), &e, 3, true)
+            n.on_finding(&f(Severity::High), &rec(true, false), None, &e, 3, true)
                 .is_none(),
             "below the level"
         );
         assert!(
             Notifier::new(None)
-                .on_finding(&f(Severity::Critical), &rec(true, false), &e, 4, true)
+                .on_finding(&f(Severity::Critical), &rec(true, false), None, &e, 4, true)
                 .is_none(),
             "off"
         );
         assert!(Notifier::new(Some(Severity::High))
-            .on_finding(&f(Severity::High), &rec(true, false), &e, 5, true)
+            .on_finding(&f(Severity::High), &rec(true, false), None, &e, 5, true)
             .is_some());
+    }
+
+    #[test]
+    fn each_decoy_a_program_opens_notifies_once() {
+        let mut n = Notifier::new(Some(Severity::Critical));
+        let e = explain();
+        let mut opens = |new, muted, decoy| {
+            let f = f(Severity::Critical);
+            n.on_finding(&f, &rec(new, muted), Some(decoy), &e, 0, true)
+                .is_some()
+        };
+        assert!(opens(true, false, "/a"));
+        assert!(!opens(false, false, "/a"), "the same one again");
+        assert!(!opens(false, true, "/b"), "muted");
+        assert!(opens(false, false, "/b"), "another decoy, same alert");
+        assert!(!opens(false, false, "/b"));
     }
 
     #[test]
@@ -430,8 +473,15 @@ mod tests {
         let e = explain();
         let shown = (0..6)
             .filter(|i| {
-                n.on_finding(&f(Severity::Critical), &rec(true, false), &e, *i, true)
-                    .is_some()
+                n.on_finding(
+                    &f(Severity::Critical),
+                    &rec(true, false),
+                    None,
+                    &e,
+                    *i,
+                    true,
+                )
+                .is_some()
             })
             .count();
         assert_eq!(shown, MAX_PER_WINDOW);
@@ -448,7 +498,14 @@ mod tests {
         let t0 = 10 * WINDOW_MS;
         for i in 0..3 {
             assert!(n
-                .on_finding(&f(Severity::Critical), &rec(true, false), &e, t0 + i, true)
+                .on_finding(
+                    &f(Severity::Critical),
+                    &rec(true, false),
+                    None,
+                    &e,
+                    t0 + i,
+                    true
+                )
                 .is_some());
         }
         // the clock jumps back an hour: still allowed to notify
@@ -456,6 +513,7 @@ mod tests {
             .on_finding(
                 &f(Severity::Critical),
                 &rec(true, false),
+                None,
                 &e,
                 t0 - 6 * WINDOW_MS,
                 true
@@ -468,7 +526,14 @@ mod tests {
         let mut n = Notifier::new(Some(Severity::Critical));
         let e = explain();
         assert!(n
-            .on_finding(&f(Severity::Critical), &rec(true, false), &e, 0, false)
+            .on_finding(
+                &f(Severity::Critical),
+                &rec(true, false),
+                None,
+                &e,
+                0,
+                false
+            )
             .is_none());
         assert!(n.flush(1, false).is_none());
         assert_eq!(
@@ -502,7 +567,7 @@ mod tests {
             signing_id: None,
         };
         let note = n
-            .on_finding(&evil, &rec(true, false), &json!({}), 0, true)
+            .on_finding(&evil, &rec(true, false), None, &json!({}), 0, true)
             .unwrap();
         assert!(!note.body.contains('\n'), "control characters removed");
         let args = |c: std::process::Command| -> Vec<String> {
@@ -566,6 +631,8 @@ mod tests {
         assert!(run("echo posted >> \"$1\"", long).is_ok());
         assert!(run("exit 0", long).is_err(), "opened, but said nothing");
         assert!(run("echo nope > \"$1\"", long).is_err());
+        let e = run("echo denied > \"$1\"", long).unwrap_err();
+        assert!(e.to_string().contains("switched off"));
         assert!(run("sleep 5", Duration::from_millis(100)).is_err());
         let _ = std::fs::remove_file(&path);
     }

@@ -423,3 +423,83 @@ fn dashboard_child_round_trip() {
     assert!(st.success() || st.code().is_some());
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn replay_reports_an_opened_decoy_once_and_the_upload_after_it() {
+    let found = |args: &[&str]| -> Vec<(String, String)> {
+        let out = leakky(&[&["replay", "fixtures/decoy.ndjson", "--json"], args].concat());
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|f| f["severity"] == "critical" || f["severity"] == "high")
+            .map(|f| (f["rule_id"].to_string(), f["severity"].to_string()))
+            .collect()
+    };
+    let pair = |a: &str, b: &str| (format!("\"{a}\""), format!("\"{b}\""));
+    assert_eq!(
+        found(&["--decoys", "fixtures/decoys.txt"]),
+        [
+            pair("LK-DECOY-001", "critical"),
+            pair("LK-SEQ-001", "critical")
+        ]
+    );
+    // without the list the same file is nothing special
+    assert!(!found(&[]).contains(&pair("LK-DECOY-001", "critical")));
+}
+
+#[test]
+fn the_decoy_list_needs_sudo() {
+    for args in [
+        &["decoys", "add"][..],
+        &["decoys", "list"],
+        &["decoys", "remove", "--all"],
+    ] {
+        let out = leakky(args);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("sudo"));
+    }
+}
+
+/// The real helper process, as the user running the tests, in a temp folder.
+#[test]
+fn the_decoy_helper_creates_and_deletes_one_file() {
+    use std::io::Write;
+    let home = std::env::temp_dir().join(format!("lk-helper-{}", std::process::id()));
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    let home = std::fs::canonicalize(home).unwrap();
+    let file = home.join(".ssh/old-nas.pem");
+    let ask = |order: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_leakky"))
+            .args(["decoys", "helper"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(order.as_bytes()).unwrap();
+        let out = c.wait_with_output().unwrap();
+        assert!(out.stdout.is_empty());
+        out.status.code()
+    };
+    let plant = |name: &str| {
+        serde_json::json!({"do": "plant", "home": home, "folder": ".ssh", "name": name, "contents": "x"})
+            .to_string()
+    };
+    assert_eq!(ask(&plant("old-nas.pem")), Some(0));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+    assert_eq!(ask(&plant("old-nas.pem")), Some(12), "taken");
+    assert_eq!(ask(&plant("../escaped")), Some(1));
+    assert!(!home.join("escaped").exists());
+    for junk in ["", "{}", "null", "{\"do\":\"plant\"}", "\u{0}\u{0}"] {
+        assert_eq!(ask(junk), Some(1), "{junk:?}");
+    }
+    let remove = |contents: &str| {
+        serde_json::json!({"do": "remove", "path": file, "contents": contents}).to_string()
+    };
+    assert_eq!(ask(&remove("y")), Some(14), "changed");
+    assert!(file.exists());
+    assert_eq!(ask(&remove("x")), Some(0));
+    assert!(!file.exists());
+    assert_eq!(ask(&remove("x")), Some(13), "gone");
+    std::fs::remove_dir_all(home).ok();
+}

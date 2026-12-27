@@ -56,6 +56,11 @@ fi
 
 if [ "$mode" = --uninstall ]; then
   if service_loaded; then sudo launchctl bootout "system/$LABEL" || true; fi
+  # Fake secrets you planted: deleted unless changed since.
+  if sudo test -e "$DATA/decoys.json"; then
+    sudo "$BIN" decoys remove --all || \
+      echo "Some decoys (fake secret files) are still there. They do nothing and are safe to delete."
+  fi
   sudo rm -f "$PLIST" /usr/local/bin/leakky
   sudo rm -rf "$BIN_DIR"
   # The Mac app and its records, if Leakky came from the .pkg installer.

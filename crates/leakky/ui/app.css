@@ -217,6 +217,13 @@ a.item:hover { background: var(--surface-2); }
 
 .empty { color: var(--muted); padding: 14px 4px; }
 
+/* ---- Decoys ------------------------------------------------------------------ */
+.field { flex: none; width: 220px; max-width: 100%; background: var(--surface-2); border: 1px solid var(--line-2); border-radius: 6px; padding: 5px 8px; }
+.field-row { display: flex; gap: 8px; }
+.decoy .bulk { flex-wrap: wrap; justify-content: flex-end; }
+.decoy .state { white-space: normal; font-size: 13px; }
+.notes-list { margin: 10px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; max-width: 80ch; }
+
 /* Events table */
 .filters { display: flex; gap: 8px; margin-left: auto; flex-wrap: wrap; }
 .filters select, .filters input {
@@ -463,6 +470,10 @@ ol.steps .step-what { font-family: var(--mono); font-size: 12px; overflow-wrap: 
   .pick { position: sticky; top: 72px; max-height: calc(100vh - 92px); overflow-y: auto; }
 }
 @media (max-width: 760px) {
+  .decoy { flex-wrap: wrap; }
+  .decoy .bulk { width: 100%; justify-content: flex-start; }
+  #decoy-add .set-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  #decoy-add .field { width: 100%; }
   .side {
     inset: auto 0 0 0; width: auto; padding: 4px 4px calc(4px + env(safe-area-inset-bottom, 0px));
     background: var(--surface); border-right: 0; border-top: 1px solid var(--line);

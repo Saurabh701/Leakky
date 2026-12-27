@@ -72,6 +72,55 @@ pub fn create_private(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Create `path` with permissions `mode` only if nothing has that name yet: a file, folder,
+/// pipe or link there makes this fail and stays as it is.
+pub fn create_only(path: &Path, mode: u32) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Names of `path`'s extended attributes; none if they can't be read.
+/// Doesn't follow a link.
+#[allow(unsafe_code)]
+pub fn xattr_names(path: &Path) -> Vec<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return vec![];
+    };
+    let mut buf = vec![0u8; 16 * 1024];
+    // SAFETY: `p` is NUL-terminated, and `buf` is as long as we say.
+    let n = unsafe {
+        libc::listxattr(
+            p.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    buf.truncate(usize::try_from(n).unwrap_or(0));
+    buf.split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
+}
+
+/// Open an ordinary file for reading. Refuses links, folders and devices,
+/// and doesn't wait on a pipe.
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(f)
+}
+
 /// `mkdir -p` with 0700 for the directories it creates, and tighten an
 /// existing `dir` to 0700 when we own it.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {

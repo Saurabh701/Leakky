@@ -273,6 +273,24 @@ Sliding windows per actor tree:
 | LK-SEQ-004 | write to persistence location → exec of that payload | high |
 | LK-SEQ-005 | `security find-*-password` / Keychain DB open → network egress | critical |
 
+### 6.3b Decoys
+
+A decoy is a fake secret the user planted and nothing has a reason to open. The engine gets the exact
+paths (`Engine::set_decoys`) and turns any open of one, by anything but Apple's own services, into
+LK-DECOY-001 (**critical**). It replaces the file rules for that event, so there is one alert, and it
+arms LK-SEQ-001. The path is in the stored event only: not in the finding's text, the log or the
+notification. `leakky replay --decoys FILE` tests this offline.
+
+`leakky decoys` (`crates/leakky/src/decoys.rs`) plants them. The root command keeps `decoys.json` (0600,
+in the data folder) and never writes in a home folder; a helper process drops to the user first, then
+creates the file (`O_EXCL|O_NOFOLLOW`) or deletes it if its contents are still what was planted. The
+daemon checks the list for changes every 10 s. File events by `leakky decoys` itself are ignored.
+
+The dashboard's **Decoys** tab does the same through the daemon (`Decoys` / `DecoysResult` on the
+channel in §8). Even listing them needs a sign-in from the last 15 minutes. The dashboard checks the
+session, and the daemon separately checks that it issued a sign-in that recently, so a bug in the web
+server alone can't reveal or change decoys. The page never gets their contents.
+
 ### 6.4 Scoring
 `risk(actor) = Σ severity_weight(finding) · e^(−Δt/τ)`, τ = 24 h. Drives the
 dashboard ordering and the "notify" threshold (default: any `high`+ alert notifies
@@ -346,12 +364,14 @@ Notifications (`notify.rs`, `macos/app/Notify.swift`): a root process can't post
 Notification Centre, so the daemon has the console user's session (`launchctl asuser` + `sudo -u`)
 open an invisible second copy of Leakky.app, which posts one with `UNUserNotificationCenter` and
 quits. A click opens Leakky at that alert.
-- The app answers "posted"; without that answer within 10 s (app missing, too old, crashed, or not
-  allowed to notify) `osascript` shows it. macOS credits those to Script Editor, so a click opens
-  that instead.
+- The app answers "posted", or why not. If macOS doesn't allow it, nothing pops up: the reason is
+  logged and the app's window says so, with a button to allow it. Only where there is no Leakky.app
+  owned by root does `osascript` show the notification; macOS credits that to Script Editor, so a
+  click there can't open the alert.
 - The app is started through `open`: a direct child would share the daemon's Full Disk Access. It
   must belong to root, so a stand-in in `/Applications` can't swallow alerts.
-- Default: new **critical** alerts only (`--notify critical|high|off`). Only `new_alert` and
+- Default: new **critical** alerts only (`--notify critical|high|off`). Only `new_alert`, or
+  another decoy opened by the same program, and
   never muted ones; at most 3 per 10 minutes, the rest summed up as "N more"; with nobody at
   the screen they're held and summed up at the next login.
 - All text travels as data (`argv` for the app, stdin for `osascript`), never as script source (names are attacker-
@@ -367,7 +387,7 @@ launchd (system domain)
      ├─ eslogger …             (root, child; restarted with backoff if it dies)
      ├─ nettop / lsof          (short-lived, polled)
      └─ leakky dashboard    (child, runs as _leakky: web server on 127.0.0.1)
-          ▲ stdin/stdout JSON lines: Init, Nonce, Live ▶ / ◀ Ready, BindFailed, SetStatus
+          ▲ stdin/stdout JSON lines: Init, Nonce, Live ▶ / ◀ Ready, BindFailed, SetStatus, Decoys
 ```
 
 - **Privilege separation.** The web server never runs as root. The
@@ -376,7 +396,7 @@ launchd (system domain)
   empty environment. The data dir is root:_leakky 0750. The DB and its -wal/-shm
   files are root:_leakky 0640, read through a read-only SQLite connection. Everything
   else in the data dir (token, snapshots, run state, raw samples, control socket) stays
-  root-only 0600. The dashboard's only way to change anything is `SetStatus` over the
+  root-only 0600. The dashboard's only ways to change anything are `Decoys` (§6.3b) and `SetStatus` over the
   pipe; the daemon re-validates it (status, ≤ 1000 ids, ≤ 3650 days, client label
   sanitised, 64 KB line cap), applies it and audits it. The daemon restarts a dashboard
   that dies, and names whoever holds the port when it can't bind (lsof needs root).

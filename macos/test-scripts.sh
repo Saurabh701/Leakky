@@ -15,6 +15,16 @@ for f in macos/pkg/scripts/preinstall macos/pkg/scripts/unsafe-folder macos/pkg/
   echo "ok    $f"
 done
 
+# Decoys are removed while the program and the list of them still exist
+for f in macos/pkg/monitor/uninstall.sh install.sh; do
+  decoys=$(grep -n 'decoys remove --all' "$f" | head -1 | cut -d: -f1)
+  gone=$(grep -nE 'rm -rf ("/Library/Application|/usr/local/libexec/leakky|"\$BIN_DIR")' "$f" | head -1 | cut -d: -f1)
+  if [ -z "$decoys" ] || [ -z "$gone" ] || [ "$decoys" -gt "$gone" ]; then
+    echo "FAIL  $f doesn't remove decoys first" >&2; exit 1
+  fi
+  echo "ok    $f removes decoys first"
+done
+
 # Folders root runs from: safe ones pass, ones you can change are named
 folder=macos/pkg/scripts/unsafe-folder
 expect() {

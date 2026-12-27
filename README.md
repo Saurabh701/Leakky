@@ -101,7 +101,7 @@ only fire for developer tools, to keep noise down.
 ## Quick start
 
 **Requirements:** macOS 13 or later, admin rights, and Rust 1.89+ from [rustup](https://rustup.rs).
-There are no prebuilt or signed binaries yet, so you build from source (and can read what you build).
+This builds from source, so you can read what you run. For a ready-made download, see [the Mac app](#with-the-mac-app).
 
 ```sh
 git clone https://github.com/Saurabh701/Leakky.git
@@ -119,15 +119,16 @@ sudo leakky ui
 ### With the Mac app
 
 The same monitor, plus a menu bar icon and a window, so you don't need Terminal afterwards.
-Apple silicon only, and there's no ready-made download yet: you build the installer yourself
-(it also needs Apple's Command Line Tools, `xcode-select --install`).
+Apple silicon only. **[Download Leakky.dmg](https://github.com/Saurabh701/Leakky/releases/latest/download/Leakky.dmg)**,
+which GitHub builds from this source ([how](.github/workflows/release.yml)), and open **Install Leakky** in it.
+Or build the installer yourself (it also needs Apple's Command Line Tools, `xcode-select --install`):
 
 ```sh
 macos/build-pkg.sh      # prints where it put Leakky-<version>.pkg; open that file
 ```
 
 1. Go through the installer. It asks for your password and opens Leakky at the end. The package
-   isn't signed, so on any Mac that *downloads* it, macOS blocks it until you allow it in System
+   isn't signed, so macOS blocks a downloaded copy: choose **Done**, then **Open Anyway** in System
    Settings → Privacy & Security.
 2. Choose **Sign in…** and enter your Mac password. macOS asks for it; Leakky never sees it.
 3. Follow the **Full Disk Access** steps on the page. After every update, switch that access off
@@ -343,8 +344,8 @@ much as what it detects. These are the controls it has (described, not audited):
   exchanges (under about 2 seconds) over QUIC (HTTP/3) or other UDP can be missed.
 - **Its view depends on `eslogger`.** A macOS update could change it. Leakky shows a "partly
   blind" warning when it can't read the feed, rather than a false all-clear.
-- **No signed releases yet.** You build from source (the Mac app: Apple silicon only), and Full Disk Access must be re-granted
-  after each update.
+- **The download isn't signed yet**, so macOS can't confirm who made it. It's for Apple silicon only, and Full Disk
+  Access must be re-granted after each update.
 
 ## Project structure
 

@@ -66,13 +66,28 @@ details p { padding: 0 0 20px; max-width: 44em; }
 
 .foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 32px; padding-block: 32px; }
 
+.allow li { align-content: start; }
+.mock { background: var(--tint); border-radius: 18px; padding: 22px; min-height: 216px; display: grid; gap: 8px; align-content: center; font-size: 15px; line-height: 1.4; }
+.dialog { text-align: center; justify-items: stretch; }
+.mock svg { justify-self: center; }
+.mock span { color: var(--muted); }
+.mock i { font-style: normal; font-weight: 600; text-align: center; padding: 7px 14px; border-radius: 8px; background: #fff; }
+.mock i:first-of-type { margin-top: 8px; }
+.mock .on { background: var(--blue); color: #fff; }
+.trust { display: grid; grid-template-columns: 1fr 1fr; gap: 32px 56px; margin-top: 52px; }
+.trust p { color: var(--muted); margin-top: 6px; }
+pre { margin: 16px 0 0; padding: 16px 18px; border-radius: 12px; background: var(--ink); color: #fff; overflow-x: auto; font-size: 15px; }
+
 @media (max-width: 860px) {
+  .trust { grid-template-columns: 1fr; }
   .hero { grid-template-columns: 1fr; }
   .three, .four { grid-template-columns: repeat(2, 1fr); }
 }
 @media (max-width: 560px) {
   .three, .four { grid-template-columns: 1fr; gap: 24px; }
   .grid li { grid-template-columns: 56px 1fr; }
+  .grid.allow li { grid-template-columns: 1fr; }
+  .mock { min-height: 0; }
   .btn { width: 100%; justify-content: center; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }

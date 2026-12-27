@@ -13,6 +13,8 @@
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+    <!-- The monitor looks for this before asking the app to post a notification. -->
+    <key>LeakkyPostsNotifications</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <!-- The page comes from this Mac only (http://127.0.0.1). -->
     <key>NSAppTransportSecurity</key>

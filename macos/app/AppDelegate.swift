@@ -5,6 +5,7 @@
 // not this app is open.
 import AppKit
 import ServiceManagement
+import UserNotifications
 import WebKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate,
@@ -21,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var checking = false
     private var downSince: Date?
     private var hiddenTicks = 0
+    /// Page to go to once the dashboard has opened.
+    private var goTo: String?
     private(set) var lastAnswer = Date()
     /// Longer than two refreshes with the window closed.
     static let staleAfter: TimeInterval = 90
@@ -30,9 +33,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // MARK: Start
 
-    func applicationDidFinishLaunching(_: Notification) {
+    /// The delegate must be set before launching ends, or a click that
+    /// started the app is lost. The click needs the window, so that's first.
+    func applicationWillFinishLaunching(_: Notification) {
         buildMenus()
         buildWindow()
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    func applicationDidFinishLaunching(_: Notification) {
         #if DEV
         return DevHooks.start(self)
         #else
@@ -40,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let atLogin = e?.eventID == kAEOpenApplication
             && e?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
         if !atLogin { showWindow() }
+        askToNotify()
         check()
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.timerFired() }
         #endif
@@ -146,6 +156,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    /// Show one alert, or the list of them.
+    func openAlerts(_ id: Int?) {
+        showWindow()
+        goTo = id.map { "#/alerts/\($0)" } ?? "#/alerts"
+        check()
+    }
+
+    /// Fetches the latest first: the alert may be newer than the open page.
+    private func goThere(_ page: String) {
+        goTo = nil
+        web.callAsyncJavaScript("return await appOpen(page)", arguments: ["page": page], in: nil, in: .page) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
+    /// Update the open page, or take it where a notification points.
+    private func update() {
+        if let page = goTo { goThere(page) } else { refresh() }
+    }
+
     func windowWillClose(_: Notification) { NSApp.setActivationPolicy(.accessory) }
 
     private func showNotice(_ symbol: String, _ title: String, _ text: String, button: String? = nil, act: (() -> Void)? = nil) {
@@ -234,7 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         switch owner {
         case .leakky:
             // Until the page has opened, there is nothing to refresh.
-            if !loaded { load() } else if !web.isHidden { refresh() }
+            if !loaded { load() } else if !web.isHidden { update() }
         case .other(let who):
             setStatus("Another program is posing as Leakky", symbol: "exclamationmark.shield.fill")
             showNotice("exclamationmark.shield", "Another program is using Leakky's address",
@@ -349,7 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         guard loaded else { return }
         web.isHidden = false
         notice.isHidden = true
-        refresh()
+        update()
     }
 
     func webView(_: WKWebView, didFail _: WKNavigation!, withError _: Error) { failed() }

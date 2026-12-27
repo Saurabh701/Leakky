@@ -8,6 +8,8 @@ where !["HOME", "USER", "LOGNAME", "TMPDIR", "SHELL", "__CF_USER_TEXT_ENCODING",
 }
 setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin", 1)
 
+if let note = Note(arguments: CommandLine.arguments) { note.postAndQuit() }
+
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate

@@ -514,6 +514,12 @@ async function appTick() {
   return appStatus();
 }
 
+/** The app calls this when a notification was clicked. */
+async function appOpen(page) {
+  await refresh(true); // the alert may be newer than what's on screen
+  location.hash = page;
+}
+
 /** What the menu bar shows. Never claims more than Home does. */
 function appStatus() {
   if (!$("signin").hidden) return { state: "signed-out", title: "Signed out", urgent: false };
@@ -1128,12 +1134,11 @@ let inflight = false;
 async function refresh(resetEvents) {
   if (inflight && !resetEvents) return;
   inflight = true;
+  const { page } = route();
   try {
     const health = await api("/api/health");
     if (!Object.keys(state.rules).length) state.rules = await api("/api/rules");
     const r = `range=${state.range}`;
-    const { page } = route();
-    const app = shownApp(state.data);
     const [sum, tl, alerts, actors, kinds, notes, history, week, apps] = await Promise.all([
       api(`/api/summary?${r}`),
       api(`/api/timeline?${r}&buckets=60`),
@@ -1145,7 +1150,6 @@ async function refresh(resetEvents) {
       api(`/api/timeline?range=${health.now - weekStart(health.now)}&buckets=500`),
       page === "apps" ? api(`/api/actors?range=${APP_RANGE}&limit=200`) : state.apps,
       page === "activity" ? loadTimeline() : null,
-      page === "apps" && state.appEvents.has(app) ? loadApp(app) : null,
     ]);
     state.apps = apps;
     state.lastOk = Date.now();
@@ -1159,6 +1163,13 @@ async function refresh(resetEvents) {
       blind: blindSensors(health),
       offline: false,
     };
+    // Only now is it known which app comes first when none is in the address.
+    const app = shownApp(state.data);
+    if (state.appEvents.has(app)) await loadApp(app);
+    // The alert in the address may be new here, or have changed tab: follow
+    // it. Choosing a tab or answering the alert takes it out of the address.
+    const { id } = route();
+    if (id != null) state.alertTab = tabOf(state.data, id) || state.alertTab;
     signedOut(false);
     trackNew(state.data.attention);
     paint();
@@ -1177,6 +1188,9 @@ async function refresh(resetEvents) {
   } finally {
     inflight = false;
   }
+  // Apps or Activity was opened meanwhile: its list wasn't asked for.
+  const now = route().page;
+  if (now !== page && (now === "apps" || now === "activity")) await refresh();
 }
 
 /** Before the first answer there's nothing to draw a page from. */

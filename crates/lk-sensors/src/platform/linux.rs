@@ -3,10 +3,6 @@
 use std::ffi::CStr;
 use std::path::Path;
 
-/// Are there sensors for this system, so that `leakky run` can watch it?
-/// Not yet: the engine, `replay`, `export` and the dashboard work.
-pub const CAN_MONITOR: bool = false;
-
 /// Root-owned folder with the installed rules.
 pub const RULES_DIR: &str = "/etc/leakky/rules";
 /// The background service's output.
@@ -26,19 +22,27 @@ pub fn is_dataless(_: &Path) -> bool {
 }
 
 /// uid of the person logged in at the screen, if it's a real user (at the
-/// login screen it's the display manager's account). None on a server.
+/// login screen it's the display manager's account). A server has no screen,
+/// so there it's who started Leakky with sudo.
 pub fn console_uid() -> Option<u32> {
-    active_uid(&std::fs::read_to_string("/run/systemd/seats/seat0").ok()?)
+    std::fs::read_to_string("/run/systemd/seats/seat0")
+        .ok()
+        .and_then(|s| active_uid(&s))
+        .or_else(|| person(&std::env::var("SUDO_UID").ok()?))
+}
+
+fn person(uid: &str) -> Option<u32> {
+    // 65534 is `nobody`
+    uid.parse()
+        .ok()
+        .filter(|u| *u >= FIRST_PERSON_UID && *u != 65534)
 }
 
 /// `ACTIVE_UID` in systemd-logind's description of a seat.
 fn active_uid(seat: &str) -> Option<u32> {
     seat.lines()
-        .find_map(|l| l.strip_prefix("ACTIVE_UID="))?
-        .parse()
-        .ok()
-        // 65534 is `nobody`
-        .filter(|u| *u >= FIRST_PERSON_UID && *u != 65534)
+        .find_map(|l| l.strip_prefix("ACTIVE_UID="))
+        .and_then(person)
 }
 
 /// Names of `p`'s extended attributes into `buf`, not following a link.

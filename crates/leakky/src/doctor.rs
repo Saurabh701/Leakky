@@ -70,11 +70,12 @@ fn sip() -> Check {
     ok("SIP status", detail)
 }
 
-fn linux_monitor() -> Check {
+/// Said here too, so that a clean report isn't taken for full cover.
+fn not_on_linux_yet() -> Check {
     Check::new(
-        "monitoring",
-        CheckStatus::Fail,
-        Some("Leakky can't watch a Linux computer yet; replay, export and `ui --serve` work"),
+        "network, start-up items",
+        CheckStatus::Skip,
+        Some("not built for Linux yet: programs and files are watched, uploads aren't"),
     )
 }
 
@@ -179,7 +180,11 @@ fn installed_binary() -> Check {
         return Check::new(
             "installed program",
             CheckStatus::Skip,
-            Some("not installed yet: ./start.sh or ./install.sh installs it"),
+            Some(if cfg!(target_os = "macos") {
+                "not installed yet: ./start.sh or ./install.sh installs it"
+            } else {
+                "not installed yet"
+            }),
         );
     }
     match lk_sensors::secure::check_trusted(p) {
@@ -200,7 +205,7 @@ fn dashboard_user() -> Check {
         None => Check::new(
             "dashboard account",
             CheckStatus::Skip,
-            Some("not created yet: ./start.sh or ./install.sh creates it"),
+            Some(&format!("not created yet: {}", crate::dashboard::ADD_USER)),
         ),
     }
 }
@@ -233,15 +238,22 @@ pub fn run(cfg: Result<Loaded>) -> Result<bool> {
         ];
         sections.push(("sensors", sensors.iter().flat_map(|s| s.check()).collect()));
     } else {
-        sections.push(("system", vec![linux_monitor(), disk_space()]));
+        sections.push(("system", vec![disk_space()]));
+        let mut checks = vec![];
+        #[cfg(target_os = "linux")]
+        checks.extend(lk_sensors::kernel::KernelSensor.check());
+        checks.extend(InventorySensor::default().check());
+        checks.push(not_on_linux_yet());
+        sections.push(("sensors", checks));
     }
     let rule_check = match &cfg {
         Ok(c) => rules(c),
         Err(e) => Check::new("rules", CheckStatus::Fail, Some(&format!("{e:#}"))),
     };
     let mut config = vec![rule_check];
+    config.extend([data_dir(), installed_binary(), dashboard_user()]);
     if mac {
-        config.extend([data_dir(), installed_binary(), dashboard_user(), launchd()]);
+        config.push(launchd());
     }
     sections.push(("config", config));
 

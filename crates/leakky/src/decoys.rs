@@ -308,7 +308,12 @@ fn check_folder(home: &Path, folder: &str) -> Answer {
         && (folder.is_empty() || folder.split('/').all(|p| !matches!(p, "" | "." | "..")));
     let top = folder.split('/').next().unwrap_or("").to_lowercase();
     // Apps' own data: they'd trip over a stray file.
-    if !plain || top == "library" || top == ".trash" {
+    let apps: &[&str] = if cfg!(target_os = "macos") {
+        &["library", ".trash"]
+    } else {
+        &[".cache", ".local", ".var", "snap"]
+    };
+    if !plain || apps.contains(&top.as_str()) {
         return Answer::BadFolder;
     }
     let dir = folder_path(home, folder);
@@ -326,6 +331,8 @@ fn check_folder(home: &Path, folder: &str) -> Answer {
             "Google Drive",
             "Mobile Documents",
             "CloudStorage",
+            "Nextcloud",
+            "ownCloud",
         ]
         .iter()
         .any(|c| name.starts_with(c))
@@ -717,14 +724,24 @@ struct Owner {
 
 /// gid and home folder of `uid`.
 fn account(uid: u32) -> Result<(u32, PathBuf)> {
-    let out = Command::new("/usr/bin/id")
-        .args(["-P", &uid.to_string()])
-        .output()?;
-    // name:password:uid:gid:class:change:expire:full name:home:shell
+    // name:password:uid:gid:class:change:expire:full name:home:shell on
+    // macOS, name:password:uid:gid:full name:home:shell on Linux
+    let (mut cmd, home_at) = if cfg!(target_os = "macos") {
+        let mut c = Command::new("/usr/bin/id");
+        c.arg("-P");
+        (c, 8)
+    } else {
+        let mut c = Command::new("/usr/bin/getent");
+        c.arg("passwd");
+        (c, 5)
+    };
+    let out = cmd.arg(uid.to_string()).output()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let f: Vec<&str> = text.trim().split(':').collect();
     let gid = f.get(3).and_then(|g| g.parse().ok());
-    let home = f.get(8).filter(|h| h.starts_with("/Users/"));
+    let home = f
+        .get(home_at)
+        .filter(|h| h.starts_with(lk_sensors::platform::HOMES));
     match (gid, home) {
         (Some(g), Some(h)) if out.status.success() && f[2] == uid.to_string() => {
             Ok((g, PathBuf::from(h)))
@@ -1356,17 +1373,15 @@ mod tests {
         std::fs::create_dir_all(cloud.join(".ssh")).unwrap();
         assert_eq!(check_folder(&cloud, ".ssh"), Answer::Synced);
         // the system's, or outside the home folder
-        std::fs::create_dir_all(m.home.join("Library/x")).unwrap();
+        let (apps, inside) = if cfg!(target_os = "macos") {
+            ("Library", "library/x")
+        } else {
+            (".local", ".local/share")
+        };
+        std::fs::create_dir_all(m.home.join(apps).join("share")).unwrap();
+        std::fs::create_dir_all(m.home.join(apps).join("x")).unwrap();
         for f in [
-            ".",
-            "..",
-            "../data",
-            "/tmp",
-            ".ssh/..",
-            ".ssh/",
-            "a//b",
-            "Library",
-            "library/x",
+            ".", "..", "../data", "/tmp", ".ssh/..", ".ssh/", "a//b", apps, inside,
         ] {
             assert_eq!(check_folder(&m.home, f), Answer::BadFolder, "{f:?}");
         }

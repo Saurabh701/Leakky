@@ -325,14 +325,6 @@ async fn main() -> ExitCode {
         Cmd::Rules {
             cmd: RulesCmd::Check,
         } => rules_check(rules),
-        // A decoy nobody watches would only give false comfort.
-        Cmd::Decoys { cmd, .. }
-            if !lk_sensors::platform::CAN_MONITOR && !matches!(cmd, DecoysCmd::Helper { .. }) =>
-        {
-            Err(anyhow::anyhow!(
-                "decoys need the monitor, which doesn't work on Linux yet"
-            ))
-        }
         Cmd::Decoys { db, cmd } => match cmd {
             DecoysCmd::Helper { uid, gid } => {
                 return ExitCode::from(decoys::run_helper(uid.zip(gid)))

@@ -8,6 +8,7 @@
 pub mod eslogger;
 mod flows;
 pub mod inventory;
+pub mod kernel;
 pub mod names;
 pub mod netpoll;
 pub mod persistence;

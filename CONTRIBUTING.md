@@ -23,6 +23,11 @@ cargo run -p leakky -- rules check
 node crates/leakky/tests/ui/check.mjs   # after changing crates/leakky/ui (needs Chrome and Node 22+)
 ```
 
+On Linux, building also needs `clang` (for the part that runs in the kernel).
+`sudo linux/test-sensor.sh target/debug/leakky` runs the real monitor for a
+few seconds and checks what it notices. Use a virtual machine or CI for that:
+it adds a user and removes it again.
+
 Everything except the live daemon runs without root. `replay` runs the full
 engine over a recorded file, which is the best way to test detection changes.
 

@@ -3,9 +3,6 @@
 use std::ffi::CStr;
 use std::path::Path;
 
-/// Are there sensors for this system, so that `leakky run` can watch it?
-pub const CAN_MONITOR: bool = true;
-
 /// Root-owned folder with the rules `install.sh` puts in place.
 pub const RULES_DIR: &str = "/Library/Application Support/Leakky/rules";
 /// Where launchd sends the background service's output.

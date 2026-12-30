@@ -178,12 +178,14 @@ pub fn is_drop_location(exe: &str) -> bool {
         "/Users/Shared/",
         "/private/var/tmp/",
         "/var/tmp/",
+        "/dev/shm/",
     ];
     if PREFIXES.iter().any(|p| exe.starts_with(p)) {
         return true;
     }
-    // /Users/<name>/Downloads/…
+    // /Users/<name>/Downloads/…, /home/<name>/Downloads/…
     exe.strip_prefix("/Users/")
+        .or_else(|| exe.strip_prefix("/home/"))
         .and_then(|r| r.split_once('/'))
         .is_some_and(|(_, rest)| rest.starts_with("Downloads/"))
 }
@@ -958,6 +960,7 @@ mod tests {
             )
             .is_empty());
         assert!(is_drop_location("/Users/dev/Downloads/x"));
+        assert!(is_drop_location("/home/dev/Downloads/x"));
         assert!(!is_drop_location("/Users/dev/src/target/debug/x"));
     }
 

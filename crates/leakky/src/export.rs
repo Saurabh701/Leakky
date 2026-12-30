@@ -1022,6 +1022,12 @@ fn read_alert(db: &Path, id: i64) -> Result<Vec<Event>> {
     Ok(events)
 }
 
+fn has_linux_homes(events: &[Event]) -> bool {
+    events
+        .iter()
+        .any(|e| serde_json::to_string(e).map_or(true, |t| t.contains("/home/")))
+}
+
 pub fn run(o: Options) -> Result<bool> {
     let (events, what) = match o.input {
         Input::File(p) => (
@@ -1033,6 +1039,10 @@ pub fn run(o: Options) -> Result<bool> {
         ),
         Input::Alert { db, id } => (read_alert(db, id)?, format!("alert {id}")),
     };
+    // The scrubber only knows macOS paths so far.
+    if has_linux_homes(&events) {
+        bail!("this was recorded on Linux, and Leakky can't hide the names in Linux paths yet. Nothing was exported");
+    }
     let id = Identity::local();
     let mut s = Scrubber::new(&id, o.keep_paths, o.keep_network);
     match crate::decoys::paths(o.data_dir) {
@@ -1167,6 +1177,17 @@ mod tests {
             EventKind::FileOpen { path, .. } => path,
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn linux_recordings_are_told_apart() {
+        let open = |p: &str| EventKind::FileOpen {
+            path: p.into(),
+            access: lk_schema::FileAccess::Read,
+        };
+        let has = |p: &str| has_linux_homes(&[ev(1, "/bin/cat", &[], open(p))]);
+        assert!(has("/home/alice/.ssh/id_rsa"));
+        assert!(!has("/Users/alice/.ssh/id_rsa"));
     }
 
     #[test]

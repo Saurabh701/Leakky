@@ -92,7 +92,7 @@ else
 fi
 if macos/sign-monitor.sh "$tmp/missing" 2>/dev/null; then echo "FAIL  a failed signing isn't noticed" >&2; exit 1; fi
 echo "ok    a failed signing is noticed"
-if awk -f rules/strip-tests.awk rules/default.yaml | grep -q 'event:'; then
+if for f in default linux macos; do awk -f rules/strip-tests.awk "rules/$f.yaml"; done | grep -q 'event:'; then
   echo "FAIL  attack examples are left in the shipped rules" >&2; exit 1
 fi
 echo "ok    shipped rules have no attack examples"

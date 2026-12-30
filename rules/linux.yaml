@@ -1,0 +1,100 @@
+# Rules for things only Linux has. See default.yaml for the format.
+
+- id: LK-FILE-009
+  title: A program opened your keyring (saved passwords)
+  severity: high
+  description: The files GNOME Keyring and KWallet keep passwords in. They're encrypted with the login password, so a thief takes the file to crack it elsewhere.
+  why: "Your keyring holds passwords that apps saved for you. The file is locked with your login password, but someone who copies it can try to guess that password on their own computer."
+  advice: "If you don't recognise the program, stop it and change your login password, then the most important passwords saved in the keyring."
+  often_harmless: "a backup program copies your home folder."
+  when:
+    kind: file_open
+    path_glob: ["~/.local/share/keyrings/*.{keyring,keystore}", "~/.local/share/kwalletd/*.{kwl,salt}"]
+  unless:
+    exe_glob: ["/usr/bin/gnome-keyring-daemon", "/usr/bin/{kwalletd5,kwalletd6,ksecretd}"]
+  tags: [credential-access, keychain, T3]
+  tests:
+    - name: a script copies the keyring
+      expect: match
+      event: {process: {exe: /usr/bin/python3.12}, kind: {type: file_open, path: /home/dev/.local/share/keyrings/login.keyring, access: read}}
+    - name: the keyring service opens its own file
+      expect: no_match
+      event: {process: {exe: /usr/bin/gnome-keyring-daemon}, kind: {type: file_open, path: /home/dev/.local/share/keyrings/login.keyring, access: read}}
+
+- id: LK-PERSIST-004
+  title: A program set something up to start automatically
+  severity: high
+  why: "Programs that start by themselves keep running after a restart. Malware does this to stay on your computer."
+  advice: "Look at the file named here. If you didn't install anything just now, delete it and restart."
+  often_harmless: "you just installed an app, or switched on its 'start at login' setting."
+  when:
+    kind: [file_create, file_rename, file_write]
+    path_glob:
+      - "~/.config/systemd/user/**/*.{service,timer,socket,path}"
+      - "~/.config/autostart/*.desktop"
+      - "/etc/systemd/{system,user}/**/*.{service,timer,socket,path}"
+      - "/etc/xdg/autostart/*.desktop"
+      - "/etc/cron.*/**"
+      - "/var/spool/cron/**"
+  unless:
+    # the system's own package manager and service manager
+    exe_glob: ["/usr/bin/{dpkg,systemctl}", "/usr/lib/systemd/**", "/usr/lib/snapd/snapd", "/snap/snapd/*/usr/lib/snapd/snapd"]
+  tags: [persistence, T4]
+  tests:
+    - name: an install script adds a user service
+      expect: match
+      event: {process: {exe: /usr/bin/node}, kind: {type: file_create, path: /home/dev/.config/systemd/user/updater.service}}
+    - name: a script adds an autostart entry
+      expect: match
+      event: {process: {exe: /usr/bin/python3.12}, kind: {type: file_rename, from: /tmp/x, to: /home/dev/.config/autostart/updater.desktop}}
+    - name: a script adds a cron job
+      expect: match
+      event: {process: {exe: /usr/bin/bash}, kind: {type: file_create, path: /etc/cron.d/updater}}
+    - name: a package brings its service
+      expect: no_match
+      event: {process: {exe: /usr/bin/dpkg}, kind: {type: file_rename, from: /etc/cron.d/x.dpkg-new, to: /etc/cron.d/x}}
+
+- id: LK-PERSIST-005
+  title: A program set extra code to load into every program
+  severity: critical
+  why: "Code named in /etc/ld.so.preload is loaded into almost every program that starts. Rootkits use it to hide and to steal passwords as they're typed."
+  advice: "Unless you set this up yourself, treat the computer as taken over: disconnect it and reinstall it."
+  often_harmless: "almost never. A few memory or security tools use it."
+  when:
+    kind: [file_create, file_rename, file_open]
+    path_glob: /etc/ld.so.preload
+  unless:
+    # every program that starts looks at the file
+    access: read
+  tags: [persistence, injection, T4, T6]
+  tests:
+    - name: the file is created
+      expect: match
+      event: {process: {exe: /usr/bin/bash}, kind: {type: file_create, path: /etc/ld.so.preload}}
+    - name: the file is changed
+      expect: match
+      event: {process: {exe: /usr/bin/tee}, kind: {type: file_open, path: /etc/ld.so.preload, access: write}}
+    - name: a starting program reads it
+      expect: no_match
+      event: {process: {exe: /usr/bin/ls}, kind: {type: file_open, path: /etc/ld.so.preload, access: read}}
+
+- id: LK-EXEC-012
+  title: A program was started with extra code slipped into it
+  severity: high
+  why: "LD_PRELOAD makes a program load someone else's code when it starts. That code can read everything the program can, including passwords."
+  advice: "Check the library named in the alert. If you don't know it, close the program and delete the library."
+  often_harmless: "you use a debugging, graphics or gaming tool that works this way."
+  when:
+    kind: process_exec
+    dyld_env_regex: '(^| )LD_(PRELOAD|AUDIT)=(/|\S*[ :]/)?(tmp|var/tmp|dev/shm|home|root)/'
+  tags: [injection, T6]
+  tests:
+    - name: a library from a folder anyone can write to
+      expect: match
+      event: {process: {exe: /usr/bin/bash}, kind: {type: process_exec, child: {exe: /usr/bin/ssh}, dyld_env: ["LD_PRELOAD=/tmp/x.so"]}}
+    - name: a library in the home folder, second in the list
+      expect: match
+      event: {process: {exe: /usr/bin/bash}, kind: {type: process_exec, child: {exe: /usr/bin/ssh}, dyld_env: ["LD_PRELOAD=/usr/lib/a.so:/home/dev/.x/b.so"]}}
+    - name: a library the system installed
+      expect: no_match
+      event: {process: {exe: /usr/bin/bash}, kind: {type: process_exec, child: {exe: /usr/bin/ls}, dyld_env: ["LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libgtk3-nocsd.so.0"]}}

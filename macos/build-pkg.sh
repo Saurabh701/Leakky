@@ -23,8 +23,10 @@ install -m 755 target/release/leakky macos/pkg/monitor/start-monitor.sh macos/pk
 macos/sign-monitor.sh "$work/monitor/leakky"
 install -m 644 launchd/dev.leakky.daemon.plist "$work/monitor/"
 install -m 644 rules/actors.yaml "$work/monitor/rules/"
-awk -f rules/strip-tests.awk rules/default.yaml >"$work/monitor/rules/default.yaml"
-chmod 644 "$work/monitor/rules/default.yaml"
+for f in default linux macos; do
+  awk -f rules/strip-tests.awk "rules/$f.yaml" >"$work/monitor/rules/$f.yaml"
+  chmod 644 "$work/monitor/rules/$f.yaml"
+done
 pkgbuild --quiet --root "$work/monitor" --install-location /usr/local/libexec/leakky \
   --ownership recommended --scripts macos/pkg/scripts \
   --identifier dev.leakky.monitor --version "$version" "$work/parts/monitor.pkg"

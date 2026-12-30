@@ -4,12 +4,14 @@
 //! alternation, a leading `~` (any user's home, since the daemon runs as root),
 //! and a leading `!` in a list to negate. Matching is ASCII case-insensitive
 //! because APFS is case-insensitive by default: `~/.SSH/ID_RSA` is the same file.
+//! On Linux it isn't, but a file that differs only in case is worth a look too.
 
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 
 /// What `~` expands to. The daemon runs as root and watches every user.
-pub const HOME_PREFIXES: &[&str] = &["/Users/*", "/var/root"];
+/// Both systems' homes, so a recording replays the same on either.
+pub const HOME_PREFIXES: &[&str] = &["/Users/*", "/var/root", "/home/*", "/root"];
 
 fn expand_braces(p: &str) -> Result<Vec<String>> {
     let Some(open) = p.find('{') else {
@@ -169,6 +171,8 @@ mod tests {
         let g = ["~/.ssh/id_*", "!~/.ssh/*.pub"];
         assert!(m(&g, "/Users/dev/.ssh/id_ed25519"));
         assert!(m(&g, "/var/root/.ssh/id_rsa"));
+        assert!(m(&g, "/home/dev/.ssh/id_rsa") && m(&g, "/root/.ssh/id_rsa"));
+        assert!(!m(&g, "/home/.ssh/id_rsa") && !m(&g, "/srv/home/dev/.ssh/id_rsa"));
         assert!(!m(&g, "/Users/dev/.ssh/id_ed25519.pub"));
         assert!(!m(&g, "/Users/dev/.ssh/known_hosts"));
         assert!(

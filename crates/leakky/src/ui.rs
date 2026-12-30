@@ -841,7 +841,7 @@ pub(crate) async fn bind(port: u16) -> Result<tokio::net::TcpListener> {
 
 /// Programs listening on TCP `port` (any address): (pid, executable).
 pub fn port_holders(port: u16) -> Vec<(i32, String)> {
-    let out = std::process::Command::new("/usr/sbin/lsof")
+    let out = std::process::Command::new(lk_sensors::platform::LSOF)
         .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fp"])
         .output();
     let mut pids: Vec<i32> = out
@@ -901,10 +901,10 @@ pub fn open_in_browser(url: &str) -> bool {
         .filter(|u| u.parse::<u32>().is_ok());
     let status = match uid {
         Some(uid) => std::process::Command::new("/usr/bin/sudo")
-            .args(["-u", &format!("#{uid}"), "/usr/bin/open", url])
+            .args(["-u", &format!("#{uid}"), lk_sensors::platform::OPEN, url])
             .status(),
         None if lk_sensors::is_root() => return false,
-        None => std::process::Command::new("/usr/bin/open")
+        None => std::process::Command::new(lk_sensors::platform::OPEN)
             .arg(url)
             .status(),
     };

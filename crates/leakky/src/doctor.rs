@@ -70,12 +70,22 @@ fn sip() -> Check {
     ok("SIP status", detail)
 }
 
+fn linux_monitor() -> Check {
+    Check::new(
+        "monitoring",
+        CheckStatus::Fail,
+        Some("Leakky can't watch a Linux computer yet; replay, export and `ui --serve` work"),
+    )
+}
+
 fn disk_space() -> Check {
-    let dir = if std::path::Path::new("/Library/Application Support").exists() {
-        "/Library/Application Support"
-    } else {
-        "/"
-    };
+    // Where the data directory is, or will be.
+    let dir = std::path::Path::new(lk_store::DEFAULT_DB_PATH)
+        .ancestors()
+        .skip(2)
+        .find(|d| d.exists())
+        .and_then(|d| d.to_str())
+        .unwrap_or("/");
     let avail_kb = cmd("/bin/df", &["-Pk", dir]).and_then(|o| {
         o.lines().nth(1).and_then(|l| {
             l.split_whitespace()
@@ -210,30 +220,30 @@ fn launchd() -> Check {
 
 /// Prints the report; returns true if nothing failed.
 pub fn run(cfg: Result<Loaded>) -> Result<bool> {
-    let mut sections: Vec<(&str, Vec<Check>)> =
-        vec![("system", vec![macos_version(), sip(), disk_space()])];
-    let sensors: Vec<Box<dyn Sensor>> = vec![
-        Box::new(EsloggerSensor::default()),
-        Box::new(NetPollSensor::default()),
-        Box::new(PersistenceSensor::default()),
-        Box::new(InventorySensor::default()),
-        Box::new(lk_sensors::names::NamesSensor),
-    ];
-    sections.push(("sensors", sensors.iter().flat_map(|s| s.check()).collect()));
+    let mac = cfg!(target_os = "macos");
+    let mut sections: Vec<(&str, Vec<Check>)> = vec![];
+    if mac {
+        sections.push(("system", vec![macos_version(), sip(), disk_space()]));
+        let sensors: Vec<Box<dyn Sensor>> = vec![
+            Box::new(EsloggerSensor::default()),
+            Box::new(NetPollSensor::default()),
+            Box::new(PersistenceSensor::default()),
+            Box::new(InventorySensor::default()),
+            Box::new(lk_sensors::names::NamesSensor),
+        ];
+        sections.push(("sensors", sensors.iter().flat_map(|s| s.check()).collect()));
+    } else {
+        sections.push(("system", vec![linux_monitor(), disk_space()]));
+    }
     let rule_check = match &cfg {
         Ok(c) => rules(c),
         Err(e) => Check::new("rules", CheckStatus::Fail, Some(&format!("{e:#}"))),
     };
-    sections.push((
-        "config",
-        vec![
-            rule_check,
-            data_dir(),
-            installed_binary(),
-            dashboard_user(),
-            launchd(),
-        ],
-    ));
+    let mut config = vec![rule_check];
+    if mac {
+        config.extend([data_dir(), installed_binary(), dashboard_user(), launchd()]);
+    }
+    sections.push(("config", config));
 
     println!("Leakky doctor (v{})\n", env!("CARGO_PKG_VERSION"));
     let mut counts = [0usize; 4];

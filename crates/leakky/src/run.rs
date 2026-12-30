@@ -220,11 +220,11 @@ fn trim(store: &mut Store, db: &Path, why: &str) {
 }
 
 /// Events from other people's processes are ignored unless `--all-users`:
-/// system and root processes (uid < 501) are always watched, as they can
-/// touch the user's files; human users only if they're at the screen.
+/// system and root processes (below the first person's uid) are always
+/// watched, as they can touch the user's files; human users only if they're at the screen.
 fn watched_process(uid: Option<u32>, console: Option<u32>) -> bool {
     match uid {
-        Some(u) if u >= 501 => Some(u) == console,
+        Some(u) if u >= lk_sensors::platform::FIRST_PERSON_UID => Some(u) == console,
         _ => true,
     }
 }
@@ -298,6 +298,9 @@ impl BundleIds {
 }
 
 pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
+    if !lk_sensors::platform::CAN_MONITOR {
+        bail!("Leakky can't watch a Linux computer yet, so nothing is being monitored. `leakky replay`, `leakky export` and `leakky ui --serve` work.");
+    }
     if !lk_sensors::is_root() {
         bail!("`leakky run` needs root and Full Disk Access (for eslogger). Try `sudo leakky run`; `leakky doctor` shows what's missing.");
     }
@@ -814,12 +817,13 @@ mod tests {
     #[test]
     fn only_the_screen_user_and_system_processes() {
         use super::watched_process;
-        assert!(watched_process(Some(0), Some(501)), "root");
-        assert!(watched_process(Some(88), Some(501)), "system daemon");
-        assert!(watched_process(None, Some(501)), "unknown (sensor events)");
-        assert!(watched_process(Some(501), Some(501)));
-        assert!(!watched_process(Some(502), Some(501)), "another person");
-        assert!(!watched_process(Some(501), None), "nobody at the screen");
+        const ANA: u32 = lk_sensors::platform::FIRST_PERSON_UID;
+        assert!(watched_process(Some(0), Some(ANA)), "root");
+        assert!(watched_process(Some(88), Some(ANA)), "system daemon");
+        assert!(watched_process(None, Some(ANA)), "unknown (sensor events)");
+        assert!(watched_process(Some(ANA), Some(ANA)));
+        assert!(!watched_process(Some(ANA + 1), Some(ANA)), "another person");
+        assert!(!watched_process(Some(ANA), None), "nobody at the screen");
     }
 
     #[tokio::test]

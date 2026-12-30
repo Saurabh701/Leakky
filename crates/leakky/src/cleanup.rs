@@ -78,8 +78,7 @@ pub fn db_size(db: &Path) -> u64 {
         .sum()
 }
 
-/// Where launchd sends the background service's output.
-pub const LOG: &str = "/Library/Logs/Leakky/leakky.log";
+pub use lk_sensors::platform::LOG;
 const LOG_MAX: u64 = 10 << 20;
 const LOG_KEEP: u64 = 1 << 20;
 

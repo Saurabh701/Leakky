@@ -168,7 +168,13 @@ fn rules_check_reports_a_broken_rule() {
 fn doctor_runs_without_root() {
     let out = leakky(&["doctor"]);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("eslogger present"), "{text}");
+    if cfg!(target_os = "macos") {
+        assert!(text.contains("eslogger present"), "{text}");
+    } else {
+        // It must not look ready where nothing can be watched.
+        assert!(text.contains("[FAIL] monitoring"), "{text}");
+        assert!(!out.status.success());
+    }
     assert!(text.contains("rules"), "{text}");
 }
 
@@ -184,7 +190,12 @@ fn run_refuses_without_root() {
     }
     let out = leakky(&["run", "--db", "/nonexistent/x.db"]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("needs root"));
+    let why = if cfg!(target_os = "macos") {
+        "needs root"
+    } else {
+        "can't watch a Linux computer yet"
+    };
+    assert!(String::from_utf8_lossy(&out.stderr).contains(why));
 }
 
 /// `export` must give a trace that replays to the same findings, credited
@@ -457,7 +468,12 @@ fn the_decoy_list_needs_sudo() {
     ] {
         let out = leakky(args);
         assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("sudo"));
+        let why = if cfg!(target_os = "macos") {
+            "sudo"
+        } else {
+            "doesn't work on Linux yet"
+        };
+        assert!(String::from_utf8_lossy(&out.stderr).contains(why));
     }
 }
 

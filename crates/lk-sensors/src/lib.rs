@@ -11,8 +11,10 @@ pub mod inventory;
 pub mod names;
 pub mod netpoll;
 pub mod persistence;
+pub mod platform;
 pub mod secure;
 
+pub use platform::{console_uid, is_dataless};
 pub use secure::write_private;
 
 use lk_schema::Event;
@@ -191,24 +193,6 @@ pub fn read_local(p: &std::path::Path) -> std::io::Result<Vec<u8>> {
 /// (~/.claude.json grows with project history).
 pub const MAX_READ: u64 = 64 << 20;
 
-/// `SF_DATALESS`: the file's content lives in the cloud, not on disk.
-pub fn is_dataless(p: &std::path::Path) -> bool {
-    use std::os::macos::fs::MetadataExt;
-    const SF_DATALESS: u32 = 0x4000_0000;
-    std::fs::metadata(p).is_ok_and(|m| m.st_flags() & SF_DATALESS != 0)
-}
-
-/// uid of the person logged in at the screen (owner of /dev/console), if
-/// it's a real user (at the login window it's root). With fast user
-/// switching this follows whoever is at the screen.
-pub fn console_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/dev/console")
-        .ok()
-        .map(|m| m.uid())
-        .filter(|u| *u >= 501)
-}
-
 /// Homes Leakky watches: by default only the logged-in user's (none at
 /// the login window); with `all_users`, everyone's. Watching other people's
 /// home folders on a shared Mac is surveillance they didn't agree to.
@@ -226,10 +210,10 @@ pub fn watched_homes(all_users: bool) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// Whether a path belongs to the watched scope: anything outside /Users, or
-/// inside one of the watched homes.
+/// Whether a path belongs to the watched scope: anything outside people's
+/// home folders, or inside one of the watched homes.
 pub fn in_scope(path: &str, homes: &[std::path::PathBuf]) -> bool {
-    !path.starts_with("/Users/")
+    !path.starts_with(platform::HOMES)
         || homes.iter().any(|h| {
             path.strip_prefix(h.to_string_lossy().as_ref())
                 .is_some_and(|rest| {
@@ -238,9 +222,9 @@ pub fn in_scope(path: &str, homes: &[std::path::PathBuf]) -> bool {
         })
 }
 
-/// Home directories of real users (`/Users/*` minus Shared and dot-dirs).
+/// Home directories of real users (all but Shared, Guest and dot-dirs).
 pub fn user_homes() -> Vec<std::path::PathBuf> {
-    let mut v: Vec<_> = std::fs::read_dir("/Users")
+    let mut v: Vec<_> = std::fs::read_dir(platform::HOMES)
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.path())
@@ -295,23 +279,24 @@ mod tests {
 
 #[cfg(test)]
 mod scope_tests {
-    use super::in_scope;
+    use super::{in_scope, platform::HOMES};
     use std::path::PathBuf;
 
     #[test]
     fn scope_is_the_watched_homes_plus_system_paths() {
-        let homes = [PathBuf::from("/Users/ana")];
+        let p = |rest: &str| format!("{HOMES}{rest}");
+        let homes = [PathBuf::from(p("ana"))];
         assert!(in_scope("/Library/LaunchDaemons/x.plist", &homes));
-        assert!(in_scope("/Users/ana/.zshrc", &homes));
+        assert!(in_scope(&p("ana/.zshrc"), &homes));
         assert!(in_scope(
-            "/Users/ana/Library/Application Support/com.apple.TCC/TCC.db|kTCCServiceCamera|x",
+            &p("ana/Library/Application Support/com.apple.TCC/TCC.db|kTCCServiceCamera|x"),
             &homes
         ));
-        assert!(!in_scope("/Users/bob/.zshrc", &homes));
+        assert!(!in_scope(&p("bob/.zshrc"), &homes));
         assert!(
-            !in_scope("/Users/anabel/.zshrc", &homes),
+            !in_scope(&p("anabel/.zshrc"), &homes),
             "prefix of another name"
         );
-        assert!(!in_scope("/Users/ana/x", &[]), "nobody logged in");
+        assert!(!in_scope(&p("ana/x"), &[]), "nobody logged in");
     }
 }

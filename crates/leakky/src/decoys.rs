@@ -754,7 +754,7 @@ fn owner() -> Result<Owner> {
     let uid = std::env::var("SUDO_UID")
         .ok()
         .and_then(|u| u.parse().ok())
-        .filter(|u| *u >= 501)
+        .filter(|u| *u >= lk_sensors::platform::FIRST_PERSON_UID)
         .or_else(lk_sensors::console_uid)
         .context("can't tell whose home folder to use: run this with sudo from your own account")?;
     Ok(Owner {
@@ -1410,6 +1410,8 @@ mod tests {
             ("Code/app/src", "git project"),
             ("Nope", "no folder ~/Nope"),
             ("/tmp", "inside your home folder"),
+            // the same folder on a Mac, another one on Linux
+            #[cfg(target_os = "macos")]
             ("documents/my taxes", "capitals"),
             ("~/../x", "is a link, or"),
         ] {
@@ -1436,13 +1438,16 @@ mod tests {
         let m = Mac::new("cloud");
         std::fs::create_dir_all(m.home.join("Documents/x")).unwrap();
         assert_eq!(check_folder(&m.home, "Documents/x"), Answer::Done);
-        let ok = Command::new("/usr/bin/xattr")
-            .args(["-w", "com.apple.icloud.desktop", "1"])
-            .arg(m.home.join("Documents"))
-            .status()
-            .unwrap();
-        assert!(ok.success());
-        assert_eq!(check_folder(&m.home, "Documents/x"), Answer::Synced);
+        #[cfg(target_os = "macos")]
+        {
+            let ok = Command::new("/usr/bin/xattr")
+                .args(["-w", "com.apple.icloud.desktop", "1"])
+                .arg(m.home.join("Documents"))
+                .status()
+                .unwrap();
+            assert!(ok.success());
+            assert_eq!(check_folder(&m.home, "Documents/x"), Answer::Synced);
+        }
         std::fs::create_dir(m.home.join("Dropbox")).unwrap();
         assert_eq!(check_folder(&m.home, "Dropbox"), Answer::Synced);
     }

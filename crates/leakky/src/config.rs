@@ -8,7 +8,7 @@ use lk_engine::attribution::{ActorResolver, ActorsConfig};
 use lk_engine::rules::RuleSet;
 use std::path::{Path, PathBuf};
 
-pub const INSTALLED_RULES_DIR: &str = "/Library/Application Support/Leakky/rules";
+pub use lk_sensors::platform::RULES_DIR as INSTALLED_RULES_DIR;
 
 /// Without the rules' tests: see build.rs.
 const EMBEDDED_DEFAULT: &str = include_str!(concat!(env!("OUT_DIR"), "/default.yaml"));

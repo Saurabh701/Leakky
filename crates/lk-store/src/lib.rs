@@ -13,7 +13,10 @@ use lk_schema::{Actor, Confidence, Event, Finding, Severity, TsMs};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
+#[cfg(target_os = "macos")]
 pub const DEFAULT_DB_PATH: &str = "/Library/Application Support/Leakky/leakky.db";
+#[cfg(not(target_os = "macos"))]
+pub const DEFAULT_DB_PATH: &str = "/var/lib/leakky/leakky.db";
 
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_init.sql"),

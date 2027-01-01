@@ -38,7 +38,7 @@
       - "/var/spool/cron/**"
   unless:
     # the system's own package manager and service manager
-    exe_glob: ["/usr/bin/{dpkg,systemctl}", "/usr/lib/systemd/**", "/usr/lib/snapd/snapd", "/snap/snapd/*/usr/lib/snapd/snapd"]
+    exe_glob: ["/{usr/,}bin/{dpkg,systemctl}", "/{usr/,}lib/systemd/**", "/usr/lib/snapd/snapd", "/snap/snapd/*/usr/lib/snapd/snapd"]
   tags: [persistence, T4]
   tests:
     - name: an install script adds a user service
@@ -114,7 +114,7 @@
       - "/usr/bin/{gdb,strace,ltrace,gcore,perf}"
       - "/usr/bin/lldb*"
       - "/usr/lib/llvm-*/bin/lldb*"
-      - "/usr/lib/systemd/systemd-coredump"
+      - "/{usr/,}lib/systemd/systemd-coredump"
       - "/{opt,usr/lib,usr/share}/**/{chrome_crashpad_handler,crashreporter}"
   tags: [credential-access, T6]
   tests:
@@ -140,7 +140,7 @@
     access: environment
   unless:
     # ps always reads them, and shows them only when asked to: LK-PROC-006
-    exe_glob: ["/usr/lib/systemd/**", "/usr/bin/{systemctl,loginctl,ps}"]
+    exe_glob: ["/{usr/,}lib/systemd/**", "/{usr/,}bin/{systemctl,loginctl,ps}"]
   tags: [credential-access, T1, T6]
   tests:
     - name: a script collects tokens
@@ -149,6 +149,9 @@
     - name: the service manager
       expect: no_match
       event: {process: {exe: /usr/lib/systemd/systemd}, kind: {type: process_access, target_pid: 2017, access: environment}}
+    - name: ps, where /bin is a folder of its own
+      expect: no_match
+      event: {process: {exe: /bin/ps}, kind: {type: process_access, target_pid: 2017, access: environment}}
     - name: ps reads it even for a plain list
       expect: no_match
       event: {process: {exe: /usr/bin/ps}, kind: {type: process_access, target_pid: 2017, access: environment}}

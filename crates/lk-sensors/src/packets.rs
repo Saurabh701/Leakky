@@ -361,8 +361,8 @@ mod tests {
         six.extend([0; 31]);
         six.push(1);
         six.extend(&p[20..]);
-        let found = names_in(&six);
-        assert_eq!((found.len(), found[0].0), (1, "::1".parse().unwrap()));
+        let to: IpAddr = "::1".parse().unwrap();
+        assert_eq!(names_in(&six), [(to, "www.example.com".into(), "tls")]);
         for n in 0..p.len() {
             names_in(&p[..n]);
         }

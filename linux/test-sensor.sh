@@ -25,6 +25,9 @@ trap clean EXIT
 useradd -m -u 7391 -s /bin/bash "$user"
 install -D -m 755 "$1" "$prog/leakky"
 install -d -m 700 "$data"
+# Not from the repo: the monitor would use its rules folder, and refuse,
+# because a normal user can change that.
+cd /
 log=$data/log
 failed=0
 ok() { echo "ok    $1"; }
@@ -54,7 +57,7 @@ pid=$!
 for _ in $(seq 100); do
   as cat "$home/.ssh/id_rsa" >/dev/null
   has LK-FILE-001 && break
-  kill -0 "$pid" 2>/dev/null || break
+  kill -0 "$pid" 2>/dev/null || { echo "FAIL  the monitor didn't start:" >&2; cat "$log" >&2; exit 1; }
   sleep 0.2
 done
 expect "a read SSH key" LK-FILE-001 "cat[" "open(Read) $home/.ssh/id_rsa" "actor=bin:/usr/bin/cat"

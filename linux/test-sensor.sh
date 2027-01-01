@@ -249,6 +249,7 @@ kill "$server"; wait "$server" 2>/dev/null; server=
 
 # Decoys
 decoys() { env SUDO_UID=7391 "$prog/leakky" decoys --db "$data/leakky.db" "$@"; }
+before=$(wc -l <"$log")
 if decoys add passwords >"$data/decoy" 2>&1; then ok "a decoy is planted"; else bad "a decoy is planted: $(cat "$data/decoy")"; fi
 file=$(grep -oE "\"path\": \"[^\"]+" "$data/decoys.json" | cut -d'"' -f4)
 if [ "$(stat -c %U "$file")" = "$user" ]; then ok "it belongs to the user"; else bad "it belongs to the user"; fi
@@ -256,7 +257,12 @@ sleep 11 # the monitor looks at the list every 10 s
 never "planting it is no alarm" LK-DECOY-001
 as cat "$file" >/dev/null
 expect "an opened decoy" LK-DECOY-001 severity=Critical actor=bin:/usr/bin/cat
-never "its name stays out of the log" "$(basename "$file")"
+# With the slash: a name can be a plain word, such as "passwords".
+if tail -n "+$((before + 1))" "$log" | grep -qF -- "/$(basename "$file")"; then
+  bad "its name stays out of the log"
+else
+  ok "its name stays out of the log"
+fi
 n=$(grep -c LK-DECOY-001 "$log")
 if decoys remove --all >/dev/null 2>&1 && [ ! -e "$file" ]; then ok "the decoy is removed"; else bad "the decoy is removed"; fi
 sleep 0.5

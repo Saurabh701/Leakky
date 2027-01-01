@@ -24,7 +24,7 @@
 //! A final check looks for anything known-private that survived.
 
 use anyhow::{bail, Context, Result};
-use lk_schema::{Event, EventKind};
+use lk_schema::{Event, EventKind, Source};
 use lk_store::redact::redact_str;
 use regex::Regex;
 use serde_json::Value;
@@ -1022,10 +1022,15 @@ fn read_alert(db: &Path, id: i64) -> Result<Vec<Event>> {
     Ok(events)
 }
 
-fn has_linux_homes(events: &[Event]) -> bool {
-    events
-        .iter()
-        .any(|e| serde_json::to_string(e).map_or(true, |t| t.contains("/home/")))
+fn from_linux(events: &[Event]) -> bool {
+    events.iter().any(|e| {
+        e.source == Source::Kernel
+            || serde_json::to_string(e).map_or(true, |t| {
+                t.contains("/home/")
+                    // a Mac's is /var/root
+                    || t.match_indices("/root/").any(|(i, _)| !t[..i].ends_with("/var"))
+            })
+    })
 }
 
 pub fn run(o: Options) -> Result<bool> {
@@ -1040,7 +1045,7 @@ pub fn run(o: Options) -> Result<bool> {
         Input::Alert { db, id } => (read_alert(db, id)?, format!("alert {id}")),
     };
     // The scrubber only knows macOS paths so far.
-    if has_linux_homes(&events) {
+    if from_linux(&events) {
         bail!("this was recorded on Linux, and Leakky can't hide the names in Linux paths yet. Nothing was exported");
     }
     let id = Identity::local();
@@ -1185,9 +1190,16 @@ mod tests {
             path: p.into(),
             access: lk_schema::FileAccess::Read,
         };
-        let has = |p: &str| has_linux_homes(&[ev(1, "/bin/cat", &[], open(p))]);
-        assert!(has("/home/alice/.ssh/id_rsa"));
-        assert!(!has("/Users/alice/.ssh/id_rsa"));
+        let linux = |p: &str| from_linux(&[ev(1, "/bin/cat", &[], open(p))]);
+        assert!(linux("/home/alice/.ssh/id_rsa"));
+        assert!(linux("/root/client-x/.env"));
+        assert!(!linux("/Users/alice/.ssh/id_rsa"));
+        assert!(!linux("/private/var/root/.ssh/id_rsa"));
+        // whatever its paths are
+        let mut e = ev(1, "/usr/bin/cat", &[], open("/srv/client-x/.env"));
+        assert!(!from_linux(std::slice::from_ref(&e)));
+        e.source = Source::Kernel;
+        assert!(from_linux(&[e]));
     }
 
     #[test]

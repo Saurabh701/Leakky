@@ -311,7 +311,7 @@ fn check_folder(home: &Path, folder: &str) -> Answer {
     let apps: &[&str] = if cfg!(target_os = "macos") {
         &["library", ".trash"]
     } else {
-        &[".cache", ".local", ".var", "snap"]
+        &[".cache", ".config", ".local", ".var", "snap"]
     };
     if !plain || apps.contains(&top.as_str()) {
         return Answer::BadFolder;
@@ -889,7 +889,7 @@ impl Commands<'_> {
                             Answer::NoFolder => format!("there's no folder {shown}"),
                             Answer::Synced => format!("{shown} is copied to the cloud, so the decoy would also appear on your other devices, where Leakky can't watch it. Choose another folder, such as Downloads"),
                             Answer::Project => format!("{shown} is in a git project, so the decoy could be published with it. Choose another folder"),
-                            Answer::BadFolder => format!("{shown} is a link, or belongs to macOS or someone else. If you typed it, check the spelling, capitals too"),
+                            Answer::BadFolder => format!("{shown} is a link, or belongs to the system, your apps or someone else. If you typed it, check the spelling, capitals too"),
                             _ => format!("couldn't create a file in {shown}"),
                         };
                         // The one that says most: not a missing folder.
@@ -1384,6 +1384,12 @@ mod tests {
             ".", "..", "../data", "/tmp", ".ssh/..", ".ssh/", "a//b", apps, inside,
         ] {
             assert_eq!(check_folder(&m.home, f), Answer::BadFolder, "{f:?}");
+        }
+        if !cfg!(target_os = "macos") {
+            std::fs::create_dir_all(m.home.join(".config/autostart")).unwrap();
+            for f in [".config", ".config/autostart"] {
+                assert_eq!(check_folder(&m.home, f), Answer::BadFolder, "{f:?}");
+            }
         }
         assert_eq!(check_folder(&m.home, "Documents"), Answer::NoFolder);
         assert!(m.listed().is_empty());

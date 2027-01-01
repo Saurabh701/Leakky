@@ -98,3 +98,88 @@
     - name: a library the system installed
       expect: no_match
       event: {process: {exe: /usr/bin/bash}, kind: {type: process_exec, child: {exe: /usr/bin/ls}, dyld_env: ["LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libgtk3-nocsd.so.0"]}}
+
+- id: LK-PROC-004
+  title: A program got into another program's memory
+  severity: high
+  description: Full access to a running program, by debugging it, /proc/<pid>/mem or process_vm_readv. Only when the system allowed it.
+  why: "A program's memory holds the passwords and keys it's using. Whoever gets in can read them, or change what the program does."
+  advice: "Fine if you're debugging. Otherwise stop the program, and change the passwords that the other one was using."
+  often_harmless: "you started a debugger, or an app is writing a crash report."
+  when:
+    kind: process_access
+    access: memory
+  unless:
+    exe_glob:
+      - "/usr/bin/{gdb,strace,ltrace,gcore,perf}"
+      - "/usr/bin/lldb*"
+      - "/usr/lib/llvm-*/bin/lldb*"
+      - "/usr/lib/systemd/systemd-coredump"
+      - "/{opt,usr/lib,usr/share}/**/{chrome_crashpad_handler,crashreporter}"
+  tags: [credential-access, T6]
+  tests:
+    - name: a script reads a browser's memory
+      expect: match
+      event: {process: {exe: /usr/bin/python3.12}, kind: {type: process_access, target_pid: 2017, access: memory}}
+    - name: a debugger
+      expect: no_match
+      event: {process: {exe: /usr/bin/gdb}, kind: {type: process_access, target_pid: 2017, access: memory}}
+    - name: something that only calls itself a crash reporter
+      expect: match
+      event: {process: {exe: /home/dev/.cache/chrome_crashpad_handler}, kind: {type: process_access, target_pid: 2017, access: memory}}
+
+- id: LK-PROC-005
+  title: A program read another program's settings, where keys are often kept
+  severity: medium
+  description: /proc/<pid>/environ of another process. Tokens and API keys are commonly passed in environment variables.
+  why: "Programs are often given their keys and tokens in environment variables. Any program you run can read those of your other programs."
+  advice: "If you don't recognise the program, stop it, and replace the keys that your terminal, servers or AI tools were started with."
+  often_harmless: "a system monitor shows it to you, or the package manager checks what needs a restart."
+  when:
+    kind: process_access
+    access: environment
+  unless:
+    # ps always reads them, and shows them only when asked to: LK-PROC-006
+    exe_glob: ["/usr/lib/systemd/**", "/usr/bin/{systemctl,loginctl,ps}"]
+  tags: [credential-access, T1, T6]
+  tests:
+    - name: a script collects tokens
+      expect: match
+      event: {process: {exe: /usr/bin/node}, kind: {type: process_access, target_pid: 2017, access: environment}}
+    - name: the service manager
+      expect: no_match
+      event: {process: {exe: /usr/lib/systemd/systemd}, kind: {type: process_access, target_pid: 2017, access: environment}}
+    - name: ps reads it even for a plain list
+      expect: no_match
+      event: {process: {exe: /usr/bin/ps}, kind: {type: process_access, target_pid: 2017, access: environment}}
+
+- id: LK-PROC-006
+  title: A program listed the settings of all programs, where keys are often kept
+  severity: medium
+  description: "`ps` with the `e` option shows every program's environment variables (`ps auxe`, `ps eww`). `ps -e` is something else, and harmless."
+  why: "Programs are often given their keys and tokens in environment variables, and this prints them all."
+  advice: "If you didn't ask for it, stop the program that ran it, and replace the keys that your terminal, servers or AI tools were started with."
+  often_harmless: "you typed `ps aux` with an extra `e`."
+  when:
+    kind: process_exec
+    exe_glob: "/{usr/,}bin/ps"
+    # Options without a dash, in the first words. One that ends in a letter
+    # that wants a value (o, p, t…) is followed by that, not by options.
+    args_regex: '^\S*ps( [A-Za-z]*[A-NP-TV-Za-jlmnrsu-z])* [A-Za-z]*e[A-Za-z]*( |$)'
+  tags: [credential-access, T1, T6]
+  tests:
+    - name: with the processes' settings
+      expect: match
+      event: {process: {exe: /usr/bin/bash}, kind: {type: process_exec, child: {exe: /usr/bin/ps, args: [ps, auxe]}}}
+    - name: as a separate option
+      expect: match
+      event: {process: {exe: /usr/bin/bash}, kind: {type: process_exec, child: {exe: /usr/bin/ps, args: [ps, ax, eww]}}}
+    - name: a plain list
+      expect: no_match
+      event: {process: {exe: /usr/bin/bash}, kind: {type: process_exec, child: {exe: /usr/bin/ps, args: [ps, aux]}}}
+    - name: every process
+      expect: no_match
+      event: {process: {exe: /usr/bin/bash}, kind: {type: process_exec, child: {exe: /usr/bin/ps, args: [ps, -ef]}}}
+    - name: a column with an e in its name
+      expect: no_match
+      event: {process: {exe: /usr/bin/bash}, kind: {type: process_exec, child: {exe: /usr/bin/ps, args: [ps, axo, etime]}}}

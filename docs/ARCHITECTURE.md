@@ -531,16 +531,27 @@ the same. What differs is in `lk-sensors`:
 - The `kernel` sensor (`src/kernel.rs`) replaces `es`. A small eBPF program
   (`bpf/leakky.bpf.c`) reports programs starting and ending, and files opened,
   created, renamed and deleted. It only watches. Reads under `/usr`, `/proc`,
-  `/sys` and `/snap` are left out in the kernel. A delete, rename or link counts
+  `/sys` and `/snap` are left out in the kernel. Opening another program's
+  memory or environment is reported separately, however it's done. A delete, rename or link counts
   only once the kernel says it worked. Records that don't fit in the 8 MB
   buffer are counted, and health then shows the sensor as degraded.
+- The `net` sensor is part of the same program. TCP connections are reported
+  once they're open, or at the first data sent for those Leakky didn't see
+  opening (older ones, and ones from outside). UDP has no connections: a new
+  destination, or the same after a minute of silence, counts as one. Sizes are
+  added up per program in the kernel and read every second, and when the
+  program ends. Traffic within the computer, and questions to its own DNS
+  servers, aren't reported.
+- The `names` sensor (`src/packets.rs`) gets copies of DNS answers and the
+  first packet of secure connections from the kernel, filtered there. Network
+  events wait 1 to 2 s so that the name is known, and keep their real time.
 - Needs kernel 5.17+ with BTF, and root.
 - Rules: `default.yaml` is shared, `macos.yaml` and `linux.yaml` have the rest.
   All are always loaded, so recordings replay the same on either system.
 
-Not there yet: network, start-up item snapshots, desktop notifications,
+Not there yet: start-up item snapshots, desktop notifications,
 hiding names in `export`, an installer. Programs in containers are seen, but by
-the paths inside their container.
+the paths inside their container. Ping and other raw traffic isn't counted.
 
 ---
 

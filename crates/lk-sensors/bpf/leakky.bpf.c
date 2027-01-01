@@ -1,9 +1,11 @@
 // The part of Leakky's Linux sensor that runs in the kernel. It only
 // watches: it can't block or change anything.
 //
-// It reports programs starting and ending, and files being opened, created,
-// renamed and deleted, as small records in a ring buffer that
-// src/kernel.rs reads. The record layout must match the parser there.
+// It reports programs starting and ending, files being opened, created,
+// renamed and deleted, programs reading each other's memory, and network
+// connections, as small records in a ring buffer that src/kernel.rs reads.
+// The record layout must match the parser there. How much each program sent
+// and received is added up in a map. What was sent is never looked at.
 //
 // Needs kernel 5.17+ with BTF (Ubuntu 24.04, Debian 12). The structs below
 // name only the fields used; the loader fixes up their positions for the
@@ -25,6 +27,8 @@ typedef long long s64;
 char LICENSE[] SEC("license") = "Dual MIT/GPL";
 
 static void *(*map_lookup)(void *map, const void *key) = (void *)1;
+static long (*map_update)(void *map, const void *key, const void *value, u64 flags) = (void *)2;
+static long (*map_delete)(void *map, const void *key) = (void *)3;
 static u64 (*get_pid_tgid)(void) = (void *)14;
 static long (*read_user)(void *dst, u32 size, const void *from) = (void *)112;
 static long (*read_kernel)(void *dst, u32 size, const void *from) = (void *)113;
@@ -52,7 +56,20 @@ typedef struct { u32 val; } kuid_t;
 struct cred { kuid_t euid; };
 typedef struct { int counter; } atomic_t;
 struct signal_struct { atomic_t live; };
+struct hlist_node { struct hlist_node *next; };
+struct hlist_head { struct hlist_node *first; };
+struct pid { struct hlist_head tasks[4]; };
+struct proc_inode { struct pid *pid; struct inode vfs_inode; };
+struct in6_addr { u8 in6_u[16]; };
+struct sock_common {
+	u32 skc_daddr, skc_rcv_saddr;
+	u16 skc_dport, skc_num, skc_family;
+	struct in6_addr skc_v6_daddr, skc_v6_rcv_saddr;
+};
+struct sock { struct sock_common __sk_common; u16 sk_protocol; };
+struct msghdr { void *msg_name; };
 struct task_struct {
+	struct hlist_node pid_links[4];
 	s32 pid, tgid;
 	int exit_code;
 	u64 start_boottime;
@@ -80,6 +97,10 @@ enum kind {
 	LINK,
 	SYMLINK,
 	RESULT,    // aux: 0 or an error
+	MEMORY,    // aux: whose memory the program may now read
+	ENVIRON,   // aux: whose environment it opened
+	CONNECT,   // aux: 6 TCP, 17 UDP; payload: struct conn
+	TRAFFIC,   // payload: struct traffic
 };
 #define TRUNCATED 1u
 
@@ -90,6 +111,18 @@ struct rec {
 	u32 uid;
 	s32 aux;
 	u32 flags;
+};
+
+// Both ends of a connection. IPv4 addresses are written as ::ffff:1.2.3.4.
+struct conn {
+	u8 local[16], remote[16];
+	u16 lport, rport; // rport in network order
+};
+
+// What a program has sent and received since it started.
+struct traffic {
+	u64 ts, out, in;
+	u32 ppid, start, uid, pad;
 };
 
 #define PATH_ROOM 4096
@@ -136,6 +169,35 @@ struct {
 	__type(value, u32);
 } OWN SEC(".maps");
 
+struct {
+	__uint(type, 1); // hash: by pid
+	__uint(max_entries, 16384);
+	__type(key, u32);
+	__type(value, struct traffic);
+} TRAFFIC_BY SEC(".maps");
+
+struct {
+	__uint(type, 9); // LRU hash: who asked for a connection that isn't open yet
+	__uint(max_entries, 16384);
+	__type(key, u64);
+	__type(value, struct rec);
+} ASKED SEC(".maps");
+
+struct {
+	__uint(type, 9); // LRU hash: TCP connections already reported
+	__uint(max_entries, 65536);
+	__type(key, u64);
+	__type(value, u32);
+} REPORTED SEC(".maps");
+
+struct peer { u8 addr[16]; u32 pid, start, port; };
+struct {
+	__uint(type, 9); // LRU hash: when a program last sent there over UDP
+	__uint(max_entries, 16384);
+	__type(key, struct peer);
+	__type(value, u64);
+} PEERS SEC(".maps");
+
 INLINE void lost(void)
 {
 	u32 zero = 0;
@@ -167,19 +229,24 @@ INLINE struct scratch *take(void)
 	return 0;
 }
 
-INLINE void start(struct scratch *s, u32 kind, s32 aux)
+INLINE void head(struct rec *h, u32 kind, s32 aux)
 {
 	struct task_struct *t = current_task();
 	u64 id = get_pid_tgid();
-	s->h.ts = boot_ns();
-	s->h.kind = kind;
-	s->h.tid = (u32)id;
-	s->h.pid = id >> 32;
-	s->h.ppid = t->real_parent->tgid;
-	s->h.start = t->group_leader->start_boottime >> 20;
-	s->h.uid = t->cred->euid.val;
-	s->h.aux = aux;
-	s->h.flags = 0;
+	h->ts = boot_ns();
+	h->kind = kind;
+	h->tid = (u32)id;
+	h->pid = id >> 32;
+	h->ppid = t->real_parent->tgid;
+	h->start = t->group_leader->start_boottime >> 20;
+	h->uid = t->cred->euid.val;
+	h->aux = aux;
+	h->flags = 0;
+}
+
+INLINE void start(struct scratch *s, u32 kind, s32 aux)
+{
+	head(&s->h, kind, aux);
 }
 
 INLINE void give_back(struct scratch *s)
@@ -278,6 +345,18 @@ INLINE void send_strings(struct scratch *s, u32 kind, unsigned long from, unsign
 	send(s, len);
 }
 
+// Report this program's traffic so far, while it's still the same program.
+INLINE void send_traffic(struct scratch *s)
+{
+	u32 pid = get_pid_tgid() >> 32;
+	struct traffic *n = map_lookup(&TRAFFIC_BY, &pid);
+	if (!n)
+		return;
+	start(s, TRAFFIC, 0);
+	*(struct traffic *)s->data = *n;
+	send(s, sizeof(*n));
+}
+
 SEC("tp_btf/sched_process_exec")
 int on_exec(u64 *ctx)
 {
@@ -289,6 +368,7 @@ int on_exec(u64 *ctx)
 	struct scratch *s = take();
 	if (!s)
 		return 0;
+	send_traffic(s);
 	struct mm_struct *mm = t->mm;
 	send_strings(s, ARGS, mm->arg_start, mm->arg_end);
 	send_strings(s, ENV, mm->env_start, mm->env_end);
@@ -327,10 +407,13 @@ int on_exit(u64 *ctx)
 		return 0;
 	struct scratch *s = take();
 	if (s) {
+		send_traffic(s);
 		start(s, EXIT, t->exit_code);
 		send(s, 0);
 		give_back(s);
 	}
+	u32 pid = t->tgid;
+	map_delete(&TRAFFIC_BY, &pid);
 	return 0;
 }
 
@@ -433,3 +516,292 @@ SEC("fexit/vfs_link")
 int linked(u64 *ctx) { return result(ctx); }
 SEC("fexit/vfs_symlink")
 int symlinked(u64 *ctx) { return result(ctx); }
+
+// Programs looking into other programs. What they hold in memory and in
+// their environment includes passwords and keys.
+INLINE void accessed(u32 kind, s32 whose)
+{
+	if (whose <= 0 || whose == (s32)(get_pid_tgid() >> 32) || ours())
+		return;
+	struct scratch *s = take();
+	if (s) {
+		start(s, kind, whose);
+		send(s, 0);
+		give_back(s);
+	}
+}
+
+// Every way to another program's memory asks here: debugging it,
+// /proc/<pid>/mem and process_vm_readv.
+SEC("fexit/security_ptrace_access_check")
+int on_memory(u64 *ctx)
+{
+	struct task_struct *t = (void *)ctx[0];
+	u32 mode = ctx[1];
+	u64 ret = 0;
+	// 2: full access, not just a look at its state. 4: only asking.
+	if (!(mode & 2) || (mode & 4) || func_ret(ctx, &ret) || (s32)ret)
+		return 0;
+	accessed(MEMORY, t->tgid);
+	return 0;
+}
+
+SEC("fexit/environ_open") // /proc/<pid>/environ
+int on_environ(u64 *ctx)
+{
+	void *inode = (void *)ctx[0];
+	u64 ret = 0;
+	if (func_ret(ctx, &ret) || (s32)ret)
+		return 0;
+	// From the file to the process it's about. Its number in the path may
+	// be a container's own.
+	struct proc_inode *p = inode -
+		(u64)__builtin_preserve_access_index(&((struct proc_inode *)0)->vfs_inode);
+	struct pid *pid = 0;
+	struct hlist_node *first = 0;
+	struct mm_struct *mm = 0;
+	s32 tgid = 0;
+	READ(pid, p->pid);
+	READ(first, pid->tasks[0].first);
+	if (!first)
+		return 0;
+	struct task_struct *t = (void *)first -
+		(u64)__builtin_preserve_access_index(&((struct task_struct *)0)->pid_links[0]);
+	READ(mm, t->mm);
+	READ(tgid, t->tgid);
+	if (mm) // the kernel's own have none
+		accessed(ENVIRON, tgid);
+	return 0;
+}
+
+// --- Network ---
+
+INLINE void v4(u8 *to, u32 addr)
+{
+	u32 *a = (u32 *)to;
+	a[0] = a[1] = 0;
+	a[2] = __builtin_bswap32(0xffff);
+	a[3] = addr;
+}
+
+INLINE int is_v4(const u8 *addr)
+{
+	const u32 *a = (const u32 *)addr;
+	return !a[0] && !a[1] && a[2] == __builtin_bswap32(0xffff);
+}
+
+// This computer itself, or the cable it's on: not the network.
+INLINE int near(const u8 *b)
+{
+	const u32 *a = (const u32 *)b;
+	if (is_v4(b))
+		return b[12] == 127 || a[3] == 0 || (b[12] == 169 && b[13] == 254);
+	if (!a[0] && !a[1] && !a[2])
+		return a[3] == 0 || a[3] == __builtin_bswap32(1);
+	return b[0] == 0xfe && (b[1] & 0xc0) == 0x80;
+}
+
+INLINE void ends(struct conn *c, struct sock *sk)
+{
+	u16 family = 0;
+	READ(family, sk->__sk_common.skc_family);
+	READ(c->lport, sk->__sk_common.skc_num);
+	READ(c->rport, sk->__sk_common.skc_dport);
+	if (family == 10) {
+		READ(c->remote, sk->__sk_common.skc_v6_daddr);
+		READ(c->local, sk->__sk_common.skc_v6_rcv_saddr);
+	} else {
+		u32 a = 0;
+		READ(a, sk->__sk_common.skc_daddr);
+		v4(c->remote, a);
+		READ(a, sk->__sk_common.skc_rcv_saddr);
+		v4(c->local, a);
+	}
+}
+
+INLINE void count(u64 out, u64 in)
+{
+	u32 pid = get_pid_tgid() >> 32;
+	struct traffic *n = map_lookup(&TRAFFIC_BY, &pid);
+	if (!n) {
+		struct task_struct *t = current_task();
+		struct traffic new = {};
+		new.ppid = t->real_parent->tgid;
+		new.start = t->group_leader->start_boottime >> 20;
+		new.uid = t->cred->euid.val;
+		map_update(&TRAFFIC_BY, &pid, &new, 1);
+		n = map_lookup(&TRAFFIC_BY, &pid);
+		if (!n) {
+			lost();
+			return;
+		}
+	}
+	n->ts = boot_ns();
+	__sync_fetch_and_add(&n->out, out);
+	__sync_fetch_and_add(&n->in, in);
+}
+
+INLINE void connected(const struct rec *who, s32 proto, const struct conn *c)
+{
+	struct scratch *s = take();
+	if (!s)
+		return;
+	if (who)
+		s->h = *who;
+	else
+		start(s, CONNECT, proto);
+	s->h.ts = boot_ns();
+	*(struct conn *)s->data = *c;
+	send(s, sizeof(*c));
+	give_back(s);
+}
+
+// Not a program: the kernel's own work, such as network drives.
+INLINE int kernels(void)
+{
+	return !current_task()->mm;
+}
+
+SEC("tp_btf/inet_sock_set_state")
+int on_state(u64 *ctx)
+{
+	struct sock *sk = (void *)ctx[0];
+	int old = ctx[1], new = ctx[2];
+	u64 key = ctx[0];
+	u32 yes = 1;
+	if (sk->sk_protocol != 6)
+		return 0;
+	if (new == 2) { // asked for
+		struct rec who;
+		if (ours() || kernels())
+			return 0;
+		head(&who, CONNECT, 6);
+		map_update(&ASKED, &key, &who, 0);
+	} else if (new == 1 && old == 2) { // open; any program may be running now
+		struct rec *who = map_lookup(&ASKED, &key);
+		if (!who)
+			return 0;
+		struct conn c = {};
+		ends(&c, sk);
+		if (!near(c.remote) && !map_lookup(&REPORTED, &key)) {
+			connected(who, 6, &c);
+			map_update(&REPORTED, &key, &yes, 0);
+		}
+		map_delete(&ASKED, &key);
+	} else if (new == 7) { // closed
+		map_delete(&ASKED, &key);
+		map_delete(&REPORTED, &key);
+	}
+	return 0;
+}
+
+INLINE int tcp_sent(u64 *ctx)
+{
+	struct sock *sk = (void *)ctx[0];
+	u64 key = ctx[0], ret = 0;
+	u32 yes = 1;
+	if (func_ret(ctx, &ret) || (s32)ret <= 0 || ours() || kernels())
+		return 0;
+	struct conn c = {};
+	ends(&c, sk);
+	if (near(c.remote))
+		return 0;
+	// Connections opened before Leakky started, or by the other side.
+	if (!map_lookup(&REPORTED, &key)) {
+		connected(0, 6, &c);
+		map_update(&REPORTED, &key, &yes, 0);
+	}
+	count((u32)ret, 0);
+	return 0;
+}
+
+SEC("fexit/tcp_sendmsg_locked")
+int on_tcp_send(u64 *ctx) { return tcp_sent(ctx); }
+SEC("fexit/tcp_sendpage") // sendfile, before kernel 6.5
+int on_tcp_sendpage(u64 *ctx) { return tcp_sent(ctx); }
+
+SEC("fexit/mptcp_sendmsg") // over several TCP connections, reported above
+int on_mptcp_send(u64 *ctx)
+{
+	u64 ret = 0;
+	struct conn c = {};
+	if (func_ret(ctx, &ret) || (s32)ret <= 0 || ours() || kernels())
+		return 0;
+	ends(&c, (void *)ctx[0]);
+	if (!near(c.remote))
+		count((u32)ret, 0);
+	return 0;
+}
+
+SEC("fentry/tcp_cleanup_rbuf")
+int on_tcp_receive(u64 *ctx)
+{
+	s32 n = ctx[1];
+	struct conn c = {};
+	if (n <= 0 || ours() || kernels())
+		return 0;
+	ends(&c, (void *)ctx[0]);
+	if (!near(c.remote))
+		count(0, n);
+	return 0;
+}
+
+INLINE int udp_sent(u64 *ctx, int v6)
+{
+	struct sock *sk = (void *)ctx[0];
+	struct msghdr *msg = (void *)ctx[1];
+	u64 ret = 0;
+	void *to = 0;
+	if (func_ret(ctx, &ret) || (s32)ret <= 0 || ours() || kernels())
+		return 0;
+	struct conn c = {};
+	ends(&c, sk);
+	READ(to, msg->msg_name);
+	if (to) { // sockaddr_in(6): family, port, then the address
+		read_kernel(&c.rport, 2, to + 2);
+		if (v6) {
+			read_kernel(c.remote, 16, to + 8);
+		} else {
+			u32 a = 0;
+			read_kernel(&a, 4, to + 4);
+			v4(c.remote, a);
+		}
+	}
+	// The kernel passes IPv4 on from one function to the other.
+	if ((v6 && is_v4(c.remote)) || near(c.remote))
+		return 0;
+	struct peer p = {};
+	struct task_struct *t = current_task();
+	__builtin_memcpy(p.addr, c.remote, 16);
+	p.pid = get_pid_tgid() >> 32;
+	p.start = t->group_leader->start_boottime >> 20;
+	p.port = c.rport;
+	u64 now = boot_ns(), *last = map_lookup(&PEERS, &p);
+	// UDP has no connections. After a minute of silence it's a new one.
+	if (!last || now - *last > 60000000000ull)
+		connected(0, 17, &c);
+	map_update(&PEERS, &p, &now, 0);
+	count((u32)ret, 0);
+	return 0;
+}
+
+SEC("fexit/udp_sendmsg")
+int on_udp_send(u64 *ctx) { return udp_sent(ctx, 0); }
+SEC("fexit/udpv6_sendmsg")
+int on_udp6_send(u64 *ctx) { return udp_sent(ctx, 1); }
+
+SEC("fentry/skb_consume_udp")
+int on_udp_receive(u64 *ctx)
+{
+	s32 n = ctx[2];
+	struct conn c = {};
+	if (n <= 0 || ours() || kernels())
+		return 0;
+	ends(&c, (void *)ctx[0]);
+	// Without a fixed other end its address is zero, which isn't near.
+	u32 *a = (u32 *)c.remote;
+	if (a[3] && near(c.remote))
+		return 0;
+	count(0, n);
+	return 0;
+}

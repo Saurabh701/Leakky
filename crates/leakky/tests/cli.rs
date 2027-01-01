@@ -172,7 +172,7 @@ fn doctor_runs_without_root() {
         assert!(text.contains("eslogger present"), "{text}");
     } else {
         assert!(text.contains("kernel type information"), "{text}");
-        assert!(text.contains("uploads aren't"), "{text}");
+        assert!(text.contains("go unnoticed"), "{text}");
     }
     assert!(text.contains("rules"), "{text}");
 }

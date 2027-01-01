@@ -18,7 +18,8 @@
 //! - `actor_kind`: kind of the resolved actor. `ancestor_kind`: kind of the
 //!   actor or of anything in its chain (self-or-ancestor).
 //! - `access`: `read` | `write` | `read_write` for `file_open`;
-//!   `get_task` | `get_task_read` | `remote_thread_create` for `process_access`.
+//!   `get_task` | `get_task_read` | `remote_thread_create` (macOS) |
+//!   `memory` | `environment` (Linux) for `process_access`.
 //! - `tcc_service`, `remote_port`, `remote_is_new`: TCC and network events.
 //! - `change`: `added` | `updated` | `removed` | `present` for `inventory_changed`.
 //! - `dyld_env_regex`: matched against the space-joined `DYLD_*` variables of
@@ -208,6 +209,8 @@ impl Matcher {
             "get_task",
             "get_task_read",
             "remote_thread_create",
+            "memory",
+            "environment",
         ];
         for a in &m.access {
             if !ACCESS.contains(&a.as_str()) {

@@ -1,5 +1,6 @@
-//! `kernel` sensor (Linux): programs starting and ending, and files being
-//! opened, created, renamed and deleted, seen by a small eBPF program
+//! `kernel` and `net` sensors (Linux): programs starting and ending, files
+//! being opened, created, renamed and deleted, programs reading each other's
+//! memory, and network connections and sizes, seen by a small eBPF program
 //! (bpf/leakky.bpf.c). Needs root and kernel 5.17+ with BTF.
 //!
 //! The kernel side sends small records. This file joins them into events: a
@@ -8,8 +9,9 @@
 //!
 //! Only the loading at the end needs Linux, so the rest is tested everywhere.
 
-use lk_schema::{Event, EventKind, FileAccess, ProcessRef, Source, TsMs};
+use lk_schema::{Event, EventKind, FileAccess, NetProto, ProcessRef, Source, TsMs};
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 // `enum kind` in bpf/leakky.bpf.c
 const EXEC: u32 = 1;
@@ -25,11 +27,17 @@ const RENAME_TO: u32 = 10;
 const LINK: u32 = 11;
 const SYMLINK: u32 = 12;
 const RESULT: u32 = 13;
+const MEMORY: u32 = 14;
+const ENVIRON: u32 = 15;
+const CONNECT: u32 = 16;
+const TRAFFIC: u32 = 17;
 
 const TRUNCATED: u32 = 1;
 const HEADER: usize = 40;
 /// More half-finished records than this means their endings were lost.
 const MAX_WAITING: usize = 4096;
+/// A program looking into others is reported again after this long (1 min).
+const LOOK_AGAIN: u64 = 60_000_000_000;
 /// Longest command line read back from /proc.
 const MAX_ARGS: u64 = 256 << 10;
 
@@ -123,6 +131,56 @@ fn from_proc(pid: i32, file: &str) -> Option<Vec<u8>> {
     (!b.is_empty()).then_some(b)
 }
 
+/// `struct conn`: this end and the other one.
+fn ends(b: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
+    let ip = |at: usize| -> Option<IpAddr> {
+        let a: [u8; 16] = b.get(at..at + 16)?.try_into().ok()?;
+        Some(Ipv6Addr::from(a).to_canonical())
+    };
+    let port = |at: usize| Some([*b.get(at)?, *b.get(at + 1)?]);
+    Some((
+        SocketAddr::new(ip(0)?, u16::from_ne_bytes(port(32)?)),
+        SocketAddr::new(ip(16)?, u16::from_be_bytes(port(34)?)),
+    ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+/// The DNS servers named in a resolv.conf.
+fn nameservers(conf: &str) -> Vec<IpAddr> {
+    conf.lines()
+        .filter_map(|l| l.trim().strip_prefix("nameserver")?.trim().parse().ok())
+        .collect()
+}
+
+/// `struct traffic`: what a program has sent and received so far.
+#[derive(Debug, Clone, Copy)]
+pub struct Traffic {
+    pub ts: u64,
+    pub out: u64,
+    pub inn: u64,
+    pub ppid: u32,
+    pub start: u32,
+    pub uid: u32,
+}
+
+impl Traffic {
+    pub const SIZE: usize = 40;
+
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        let b: &[u8; Self::SIZE] = b.get(..Self::SIZE)?.try_into().ok()?;
+        let long = |at: usize| u64::from_ne_bytes(std::array::from_fn(|i| b[at + i]));
+        let int = |at: usize| u32::from_ne_bytes(std::array::from_fn(|i| b[at + i]));
+        Some(Self {
+            ts: long(0),
+            out: long(8),
+            inn: long(16),
+            ppid: int(24),
+            start: int(28),
+            uid: int(32),
+        })
+    }
+}
+
 /// The parts of a program start that arrive before its path.
 #[derive(Default)]
 struct Start {
@@ -143,6 +201,14 @@ pub struct Joiner {
     starting: HashMap<u32, Start>,
     /// By thread: a change that the kernel hasn't confirmed yet.
     waiting: HashMap<u32, Event>,
+    /// By pid: when it started, and what it had sent and received when that
+    /// was last reported.
+    traffic: HashMap<i32, (u32, u64, u64)>,
+    /// When a program last looked into another one, by pid and kind.
+    looked: HashMap<(i32, u32), u64>,
+    /// This computer's DNS servers. Every program that goes online asks them
+    /// first: that isn't where it's going.
+    resolvers: Vec<IpAddr>,
     pub records: u64,
     pub unreadable: u64,
 }
@@ -158,6 +224,9 @@ impl Joiner {
                 .collect(),
             starting: HashMap::new(),
             waiting: HashMap::new(),
+            traffic: HashMap::new(),
+            looked: HashMap::new(),
+            resolvers: vec![],
             records: 0,
             unreadable: 0,
         }
@@ -165,6 +234,46 @@ impl Joiner {
 
     pub fn set_boot(&mut self, boot_ms: TsMs) {
         self.boot_ms = boot_ms;
+    }
+
+    pub fn set_resolvers(&mut self, all: Vec<IpAddr>) {
+        self.resolvers = all;
+    }
+
+    /// What `pid` sent and received since this was last asked.
+    pub fn traffic(&mut self, pid: i32, t: &Traffic) -> Option<Event> {
+        if self.traffic.len() > 8 * MAX_WAITING {
+            self.traffic.clear(); // their endings were lost
+        }
+        let before = self
+            .traffic
+            .insert(pid, (t.start, t.out, t.inn))
+            .filter(|b| b.0 == t.start);
+        let (_, out, inn) = before.unwrap_or_default();
+        let (bytes_out, bytes_in) = (t.out.saturating_sub(out), t.inn.saturating_sub(inn));
+        if bytes_out == 0 && bytes_in == 0 {
+            return None;
+        }
+        let h = Header {
+            ts: t.ts,
+            kind: TRAFFIC,
+            tid: 0,
+            pid,
+            ppid: t.ppid as i32,
+            start: t.start,
+            uid: t.uid,
+            aux: 0,
+            flags: 0,
+        };
+        let ev = self.event(
+            &h,
+            EventKind::NetBytes {
+                bytes_in,
+                bytes_out,
+                interval_ms: 0,
+            },
+        );
+        self.unless_ours(&h, ev).pop()
     }
 
     /// Events completed by one record: none, one, or two (a new file is both
@@ -235,6 +344,9 @@ impl Joiner {
                     },
                 );
                 self.exes.remove(&h.pid);
+                self.traffic.remove(&h.pid);
+                self.looked.remove(&(h.pid, MEMORY));
+                self.looked.remove(&(h.pid, ENVIRON));
                 self.starting.remove(&h.tid);
                 self.waiting.remove(&h.tid);
                 return self.unless_ours(&h, ev);
@@ -285,6 +397,51 @@ impl Joiner {
                     _ => vec![],
                 }
             }
+            MEMORY | ENVIRON => {
+                // One that goes through all programs is one event, not
+                // hundreds.
+                if self.looked.len() > MAX_WAITING {
+                    self.looked.clear();
+                }
+                let last = self.looked.get(&(h.pid, h.kind));
+                if last.is_some_and(|t| h.ts.saturating_sub(*t) < LOOK_AGAIN) {
+                    return vec![];
+                }
+                self.looked.insert((h.pid, h.kind), h.ts);
+                let access = if h.kind == MEMORY {
+                    "memory"
+                } else {
+                    "environment"
+                };
+                EventKind::ProcessAccess {
+                    target_pid: h.aux,
+                    access: access.into(),
+                }
+            }
+            CONNECT => {
+                let Some((local, remote)) = ends(data) else {
+                    self.unreadable += 1;
+                    return vec![];
+                };
+                if remote.port() == 53 && self.resolvers.contains(&remote.ip()) {
+                    return vec![];
+                }
+                let udp = h.aux == 17;
+                EventKind::NetConnection {
+                    proto: if udp { NetProto::Udp } else { NetProto::Tcp },
+                    local: Some(local.to_string()),
+                    remote: remote.to_string(),
+                    remote_host: None,
+                    state: Some(if udp { "connected" } else { "established" }.into()),
+                }
+            }
+            TRAFFIC => {
+                let Some(t) = Traffic::parse(data) else {
+                    self.unreadable += 1;
+                    return vec![];
+                };
+                return self.traffic(h.pid, &t).into_iter().collect();
+            }
             _ => {
                 self.unreadable += 1;
                 return vec![];
@@ -317,7 +474,10 @@ impl Joiner {
         Event {
             v: lk_schema::SCHEMA_VERSION,
             ts: self.boot_ms + (h.ts / 1_000_000) as i64,
-            source: Source::Kernel,
+            source: match kind {
+                EventKind::NetConnection { .. } | EventKind::NetBytes { .. } => Source::NetPoll,
+                _ => Source::Kernel,
+            },
             process: self.process(h),
             kind,
             attribution: None,
@@ -425,9 +585,10 @@ mod live {
     use super::*;
     use crate::{is_root, now_ms, Check, CheckStatus, EventTx, Sensor, HEARTBEAT};
     use anyhow::Context;
-    use aya::maps::{Array, MapData, PerCpuArray, RingBuf};
+    use aya::maps::{Array, HashMap as BpfMap, MapData, PerCpuArray, RingBuf};
     use aya::programs::{BtfTracePoint, FEntry, FExit};
     use aya::{Btf, Ebpf};
+    use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
     use tokio::io::unix::AsyncFd;
     use tokio::task::JoinHandle;
@@ -435,13 +596,111 @@ mod live {
     static PROGRAM: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/leakky.bpf.o"));
     const BTF: &str = "/sys/kernel/btf/vmlinux";
 
+    /// Connections wait this long before they're reported, so that the
+    /// website's name, which a program sends first, is known by then. Sizes
+    /// wait longer: they only count for a connection that's known.
+    const HOLD: Duration = Duration::from_millis(1000);
+    const HOLD_SIZES: Duration = Duration::from_millis(1700);
+    /// More than this is let go early.
+    const MAX_HELD: usize = 20_000;
+
     pub struct KernelSensor;
+
+    /// Network events that wait for their time.
+    #[derive(Default)]
+    struct Held {
+        by_due: BTreeMap<(Instant, u64), Event>,
+        n: u64,
+    }
+
+    impl Held {
+        /// The event back if it needn't wait.
+        fn put(&mut self, ev: Event) -> Option<Event> {
+            let hold = match ev.kind {
+                EventKind::NetConnection { .. } => HOLD,
+                EventKind::NetBytes { .. } => HOLD_SIZES,
+                _ => return Some(ev),
+            };
+            self.n += 1;
+            self.by_due.insert((Instant::now() + hold, self.n), ev);
+            None
+        }
+
+        fn take(&mut self) -> Option<Event> {
+            let first = self.by_due.first_entry()?;
+            let ready = first.key().0 <= Instant::now();
+            (ready || self.by_due.len() > MAX_HELD)
+                .then(|| self.by_due.pop_first())
+                .flatten()
+                .map(|(_, ev)| ev)
+        }
+    }
+
+    fn resolvers() -> Vec<IpAddr> {
+        ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"]
+            .iter()
+            .filter_map(|f| std::fs::read_to_string(f).ok())
+            .flat_map(|s| nameservers(&s))
+            .collect()
+    }
 
     struct Loaded {
         /// Watching stops when this is dropped.
         _ebpf: Ebpf,
         events: AsyncFd<RingBuf<MapData>>,
         lost: PerCpuArray<MapData, u64>,
+        traffic: BpfMap<MapData, u32, [u8; Traffic::SIZE]>,
+        /// Why the network can't be watched.
+        no_net: Option<String>,
+    }
+
+    fn fentry(ebpf: &mut Ebpf, btf: &Btf, program: &str, hook: &str) -> anyhow::Result<()> {
+        let p: &mut FEntry = ebpf
+            .program_mut(program)
+            .with_context(|| program.to_owned())?
+            .try_into()?;
+        p.load(hook, btf).with_context(|| hook.to_owned())?;
+        p.attach().with_context(|| hook.to_owned())?;
+        Ok(())
+    }
+
+    fn fexit(ebpf: &mut Ebpf, btf: &Btf, program: &str, hook: &str) -> anyhow::Result<()> {
+        let p: &mut FExit = ebpf
+            .program_mut(program)
+            .with_context(|| program.to_owned())?
+            .try_into()?;
+        p.load(hook, btf).with_context(|| hook.to_owned())?;
+        p.attach().with_context(|| hook.to_owned())?;
+        Ok(())
+    }
+
+    fn tracepoint(ebpf: &mut Ebpf, btf: &Btf, program: &str, hook: &str) -> anyhow::Result<()> {
+        let p: &mut BtfTracePoint = ebpf
+            .program_mut(program)
+            .with_context(|| program.to_owned())?
+            .try_into()?;
+        p.load(hook, btf).with_context(|| hook.to_owned())?;
+        p.attach().with_context(|| hook.to_owned())?;
+        Ok(())
+    }
+
+    fn watch_network(ebpf: &mut Ebpf, btf: &Btf) -> anyhow::Result<()> {
+        tracepoint(ebpf, btf, "on_state", "inet_sock_set_state")?;
+        fexit(ebpf, btf, "on_tcp_send", "tcp_sendmsg_locked")?;
+        fexit(ebpf, btf, "on_udp_send", "udp_sendmsg")?;
+        fentry(ebpf, btf, "on_tcp_receive", "tcp_cleanup_rbuf")?;
+        fentry(ebpf, btf, "on_udp_receive", "skb_consume_udp")?;
+        // Not every kernel has these.
+        for (program, hook) in [
+            ("on_udp6_send", "udpv6_sendmsg"),
+            ("on_tcp_sendpage", "tcp_sendpage"),
+            ("on_mptcp_send", "mptcp_sendmsg"),
+        ] {
+            if let Err(e) = fexit(ebpf, btf, program, hook) {
+                tracing::debug!("not watched: {}", short(&format!("{e:#}")));
+            }
+        }
+        Ok(())
     }
 
     fn load() -> anyhow::Result<Loaded> {
@@ -454,9 +713,7 @@ mod live {
             ("on_fork", "sched_process_fork"),
             ("on_exit", "sched_process_exit"),
         ] {
-            let p: &mut BtfTracePoint = ebpf.program_mut(program).context(program)?.try_into()?;
-            p.load(hook, &btf).with_context(|| hook.to_owned())?;
-            p.attach().with_context(|| hook.to_owned())?;
+            tracepoint(&mut ebpf, &btf, program, hook)?;
         }
         // The results first: a change must never wait for one that can't come.
         for (program, hook) in [
@@ -464,10 +721,10 @@ mod live {
             ("renamed", "vfs_rename"),
             ("linked", "vfs_link"),
             ("symlinked", "vfs_symlink"),
+            ("on_memory", "security_ptrace_access_check"),
+            ("on_environ", "environ_open"),
         ] {
-            let p: &mut FExit = ebpf.program_mut(program).context(program)?.try_into()?;
-            p.load(hook, &btf).with_context(|| hook.to_owned())?;
-            p.attach().with_context(|| hook.to_owned())?;
+            fexit(&mut ebpf, &btf, program, hook)?;
         }
         for (program, hook) in [
             ("on_unlink", "security_path_unlink"),
@@ -476,10 +733,13 @@ mod live {
             ("on_symlink", "security_path_symlink"),
             ("on_open", "security_file_open"),
         ] {
-            let p: &mut FEntry = ebpf.program_mut(program).context(program)?.try_into()?;
-            p.load(hook, &btf).with_context(|| hook.to_owned())?;
-            p.attach().with_context(|| hook.to_owned())?;
+            fentry(&mut ebpf, &btf, program, hook)?;
         }
+        // Files and programs are still worth watching without it.
+        let no_net = watch_network(&mut ebpf, &btf)
+            .err()
+            .map(|e| short(&format!("{e:#}")));
+        let traffic = BpfMap::try_from(ebpf.take_map("TRAFFIC_BY").context("no TRAFFIC_BY map")?)?;
         let events = RingBuf::try_from(ebpf.take_map("EVENTS").context("no EVENTS map")?)?;
         let lost = PerCpuArray::try_from(ebpf.take_map("LOST").context("no LOST map")?)?;
         // SAFETY: the ring buffer keeps its file open, and returns the same
@@ -489,6 +749,8 @@ mod live {
         Ok(Loaded {
             events,
             lost,
+            traffic,
+            no_net,
             _ebpf: ebpf,
         })
     }
@@ -545,6 +807,11 @@ mod live {
                     boot_now(),
                     &processes(std::path::Path::new("/proc")),
                 );
+                joiner.set_resolvers(resolvers());
+                let mut held = Held::default();
+                let mut connections = 0u64;
+                let mut sizes = tokio::time::interval(Duration::from_secs(1));
+                let mut release = tokio::time::interval(Duration::from_millis(100));
                 let mut lost_before = 0;
                 let mut since = Instant::now();
                 let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -562,13 +829,33 @@ mod live {
                                     None => { empty = true; break }
                                 };
                                 for ev in events {
-                                    if tx.send(ev).await.is_err() {
-                                        return Ok(());
+                                    if matches!(ev.kind, EventKind::NetConnection { .. }) {
+                                        connections += 1;
+                                    }
+                                    if let Some(ev) = held.put(ev) {
+                                        if tx.send(ev).await.is_err() {
+                                            return Ok(());
+                                        }
                                     }
                                 }
                             }
                             if empty {
                                 guard.clear_ready();
+                            }
+                        }
+                        _ = sizes.tick(), if l.no_net.is_none() => {
+                            // One that ends meanwhile reports its own.
+                            for (pid, t) in l.traffic.iter().flatten() {
+                                if let Some(t) = Traffic::parse(&t) {
+                                    joiner.traffic(pid as i32, &t).and_then(|ev| held.put(ev));
+                                }
+                            }
+                        }
+                        _ = release.tick() => {
+                            while let Some(ev) = held.take() {
+                                if tx.send(ev).await.is_err() {
+                                    return Ok(());
+                                }
                             }
                         }
                         _ = tick.tick() => {
@@ -577,7 +864,26 @@ mod live {
                             }
                             first = false;
                             let lost: u64 = l.lost.get(&0, 0)?.iter().sum();
-                            let ev = beat(joiner.records, joiner.unreadable, lost - lost_before, since.elapsed().as_secs());
+                            let secs = since.elapsed().as_secs();
+                            let net = match &l.no_net {
+                                Some(why) => crate::health_event(Source::NetPoll, "down", why.clone()),
+                                None if lost > lost_before => crate::health_event(
+                                    Source::NetPoll,
+                                    "degraded",
+                                    "records were lost: some connections may be missing",
+                                ),
+                                None => crate::health_event(
+                                    Source::NetPoll,
+                                    "ok",
+                                    format!("{connections} new connections in the last {secs} s"),
+                                ),
+                            };
+                            connections = 0;
+                            joiner.set_resolvers(resolvers());
+                            if tx.send(net).await.is_err() {
+                                return Ok(());
+                            }
+                            let ev = beat(joiner.records, joiner.unreadable, lost - lost_before, secs);
                             lost_before = lost;
                             joiner.records = 0;
                             joiner.unreadable = 0;
@@ -677,6 +983,97 @@ mod tests {
         assert!(
             matches!(ev.kind, EventKind::FileRename { from, to } if from == "/tmp/a" && to == "/etc/b")
         );
+    }
+
+    fn conn(remote: &str, port: u16) -> Vec<u8> {
+        let ip = |s: &str| match s.parse().unwrap() {
+            IpAddr::V4(a) => a.to_ipv6_mapped().octets(),
+            IpAddr::V6(a) => a.octets(),
+        };
+        let mut b = [ip("10.0.0.5"), ip(remote)].concat();
+        b.extend(51000u16.to_ne_bytes());
+        b.extend(port.to_be_bytes());
+        b
+    }
+
+    #[test]
+    fn connections() {
+        let mut j = joiner();
+        let ev = j
+            .add(&rec(CONNECT, 70, 6, 0, &conn("203.0.113.9", 443)))
+            .remove(0);
+        assert_eq!(ev.source, Source::NetPoll);
+        assert_eq!(ev.process.exe.as_deref(), Some("/usr/bin/bash"));
+        assert!(
+            matches!(ev.kind, EventKind::NetConnection { proto: NetProto::Tcp, local: Some(l), remote, .. }
+                if l == "10.0.0.5:51000" && remote == "203.0.113.9:443")
+        );
+        let ev = j
+            .add(&rec(CONNECT, 70, 17, 0, &conn("2001:db8::1", 443)))
+            .remove(0);
+        assert!(
+            matches!(ev.kind, EventKind::NetConnection { proto: NetProto::Udp, remote, .. }
+                if remote == "[2001:db8::1]:443")
+        );
+        // Asking this computer's DNS server isn't a destination; another's is.
+        j.set_resolvers(nameservers("# x\nnameserver 10.0.0.1\noptions edns0\n"));
+        let dns = |j: &mut Joiner, ip| j.add(&rec(CONNECT, 70, 17, 0, &conn(ip, 53))).len();
+        assert_eq!((dns(&mut j, "10.0.0.1"), dns(&mut j, "10.0.0.2")), (0, 1));
+        assert!(j.add(&rec(CONNECT, 70, 6, 0, &[0; 35])).is_empty(), "short");
+        assert_eq!(j.unreadable, 1);
+    }
+
+    #[test]
+    fn sizes_are_what_was_added() {
+        let mut j = joiner();
+        let t = |start, out, inn| Traffic {
+            ts: 0,
+            out,
+            inn,
+            ppid: 9,
+            start,
+            uid: 1000,
+        };
+        let mut add = |t: Traffic| match j.traffic(70, &t)?.kind {
+            EventKind::NetBytes {
+                bytes_in,
+                bytes_out,
+                ..
+            } => Some((bytes_out, bytes_in)),
+            _ => None,
+        };
+        assert_eq!(add(t(1, 100, 5)), Some((100, 5)));
+        assert_eq!(add(t(1, 100, 5)), None);
+        assert_eq!(add(t(1, 150, 5)), Some((50, 0)));
+        assert_eq!(add(t(2, 40, 0)), Some((40, 0)), "another program");
+        // as a record, when the program ends
+        let mut b = vec![];
+        for x in [0u64, 90, 0] {
+            b.extend(x.to_ne_bytes());
+        }
+        for x in [9u32, 2, 1000, 0] {
+            b.extend(x.to_ne_bytes());
+        }
+        let ev = j.add(&rec(TRAFFIC, 70, 0, 0, &b)).remove(0);
+        assert!(matches!(ev.kind, EventKind::NetBytes { bytes_out: 50, .. }));
+        assert!(j.add(&rec(TRAFFIC, 70, 0, 0, &b[1..])).is_empty());
+    }
+
+    #[test]
+    fn looking_into_other_programs() {
+        let mut j = joiner();
+        for (kind, name) in [(MEMORY, "memory"), (ENVIRON, "environment")] {
+            let ev = j.add(&rec(kind, 70, 42, 0, b"")).remove(0);
+            assert!(
+                matches!(ev.kind, EventKind::ProcessAccess { target_pid: 42, access } if access == name)
+            );
+            assert!(j.add(&rec(kind, 70, 43, 0, b"")).is_empty(), "the next one");
+            let mut later = rec(kind, 70, 44, 0, b"");
+            later[..8].copy_from_slice(&(2 * LOOK_AGAIN).to_ne_bytes());
+            assert_eq!(j.add(&later).len(), 1);
+        }
+        j.add(&rec(EXIT, 70, 0, 0, b""));
+        assert_eq!(j.add(&rec(MEMORY, 70, 42, 0, b"")).len(), 1, "a new one");
     }
 
     #[test]

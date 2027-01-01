@@ -1022,18 +1022,39 @@ fn read_alert(db: &Path, id: i64) -> Result<Vec<Event>> {
     Ok(events)
 }
 
+/// For files, which may come from another computer. Folders that are the same
+/// on a Mac (/tmp, /opt) say nothing, but hold no more there than here.
 fn from_linux(events: &[Event]) -> bool {
+    const ONLY_THERE: [&str; 7] = [
+        "/media/",
+        "/mnt/",
+        "/srv/",
+        "/run/",
+        "/proc/",
+        "/snap/",
+        "/usr/lib/systemd/",
+    ];
+    // At the start of a path, not further in: a Mac has /var/run.
+    let starts = |t: &str, at: usize| {
+        !t[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '~'))
+    };
     events.iter().any(|e| {
         e.source == Source::Kernel
             || serde_json::to_string(e).map_or(true, |t| {
+                // Home folders count anywhere, as in `-I/home/…`.
                 t.contains("/home/")
-                    // a Mac's is /var/root
-                    || t.match_indices("/root/").any(|(i, _)| !t[..i].ends_with("/var"))
+                    || t.match_indices("/root/")
+                        .any(|(at, _)| !t[..at].ends_with("/var"))
+                    || ONLY_THERE
+                        .iter()
+                        .any(|p| t.match_indices(p).any(|(at, _)| starts(&t, at)))
             })
     })
 }
 
 pub fn run(o: Options) -> Result<bool> {
+    // Alerts are this computer's own, whatever is in them.
+    let own = matches!(o.input, Input::Alert { .. });
     let (events, what) = match o.input {
         Input::File(p) => (
             read_file(p)?,
@@ -1045,7 +1066,7 @@ pub fn run(o: Options) -> Result<bool> {
         Input::Alert { db, id } => (read_alert(db, id)?, format!("alert {id}")),
     };
     // The scrubber only knows macOS paths so far.
-    if from_linux(&events) {
+    if (own && cfg!(target_os = "linux")) || from_linux(&events) {
         bail!("this was recorded on Linux, and Leakky can't hide the names in Linux paths yet. Nothing was exported");
     }
     let id = Identity::local();
@@ -1195,8 +1216,24 @@ mod tests {
         assert!(linux("/root/client-x/.env"));
         assert!(!linux("/Users/alice/.ssh/id_rsa"));
         assert!(!linux("/private/var/root/.ssh/id_rsa"));
+        for p in [
+            "/srv/client-x/.env",
+            "/media/alice/Client X/a",
+            "/mnt/client-x/a",
+            "-I/home/alice/x",
+        ] {
+            assert!(linux(p), "{p}");
+        }
+        for p in [
+            "/private/var/run/x",
+            "/Users/alice/mnt/x",
+            "/Users/alice/a b/x",
+            "/tmp/x",
+        ] {
+            assert!(!linux(p), "{p}");
+        }
         // whatever its paths are
-        let mut e = ev(1, "/usr/bin/cat", &[], open("/srv/client-x/.env"));
+        let mut e = ev(1, "/opt/x", &[], open("/tmp/x"));
         assert!(!from_linux(std::slice::from_ref(&e)));
         e.source = Source::Kernel;
         assert!(from_linux(&[e]));

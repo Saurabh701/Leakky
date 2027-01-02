@@ -156,8 +156,8 @@ struct {
 } EVENTS SEC(".maps");
 
 struct {
-	__uint(type, 6); // per-CPU array: records that didn't fit
-	__uint(max_entries, 1);
+	__uint(type, 6); // per-CPU array: records that didn't fit, NETWORK or OTHER
+	__uint(max_entries, 2);
 	__type(key, u32);
 	__type(value, u64);
 } LOST SEC(".maps");
@@ -198,10 +198,11 @@ struct {
 	__type(value, u64);
 } PEERS SEC(".maps");
 
-INLINE void lost(void)
+enum { OTHER, NETWORK }; // keys of LOST
+
+INLINE void lost(u32 what)
 {
-	u32 zero = 0;
-	u64 *n = map_lookup(&LOST, &zero);
+	u64 *n = map_lookup(&LOST, &what);
 	if (n)
 		__sync_fetch_and_add(n, 1);
 }
@@ -215,7 +216,7 @@ INLINE int ours(void)
 
 // A working area on this CPU. Another task can take over the CPU while one is
 // in use, so there are a few and each is marked while it's taken.
-INLINE struct scratch *take(void)
+INLINE struct scratch *take(u32 what)
 {
 	for (u32 i = 0; i < SLOTS; i++) {
 		u32 k = i;
@@ -225,7 +226,7 @@ INLINE struct scratch *take(void)
 		if (!__sync_lock_test_and_set(&s->busy, 1))
 			return s;
 	}
-	lost();
+	lost(what);
 	return 0;
 }
 
@@ -259,7 +260,7 @@ INLINE void send(struct scratch *s, u32 len)
 	if (len > DATA_ROOM)
 		len = DATA_ROOM;
 	if (ring_output(&EVENTS, &s->h, sizeof(s->h) + len, 0))
-		lost();
+		lost(s->h.kind == CONNECT || s->h.kind == TRAFFIC ? NETWORK : OTHER);
 }
 
 // One step up from s->d. Returns 1 to stop.
@@ -365,7 +366,7 @@ int on_exec(u64 *ctx)
 	struct file *exe = 0;
 	if (ours())
 		return 0;
-	struct scratch *s = take();
+	struct scratch *s = take(OTHER);
 	if (!s)
 		return 0;
 	send_traffic(s);
@@ -390,7 +391,7 @@ int on_fork(u64 *ctx)
 	struct task_struct *child = (void *)ctx[1];
 	if (child->pid != child->tgid) // a thread
 		return 0;
-	struct scratch *s = take();
+	struct scratch *s = take(OTHER);
 	if (s) {
 		start(s, FORK, child->tgid);
 		send(s, 0);
@@ -405,15 +406,17 @@ int on_exit(u64 *ctx)
 	struct task_struct *t = (void *)ctx[0];
 	if (t->signal->live.counter) // other threads are still running
 		return 0;
-	struct scratch *s = take();
-	if (s) {
+	u32 pid = t->tgid;
+	struct scratch *s = take(map_lookup(&TRAFFIC_BY, &pid) ? NETWORK : OTHER);
+	if (s)
 		send_traffic(s);
+	// Before EXIT is sent: seen after it, this would look like a new program's.
+	map_delete(&TRAFFIC_BY, &pid);
+	if (s) {
 		start(s, EXIT, t->exit_code);
 		send(s, 0);
 		give_back(s);
 	}
-	u32 pid = t->tgid;
-	map_delete(&TRAFFIC_BY, &pid);
 	return 0;
 }
 
@@ -426,7 +429,7 @@ int on_open(u64 *ctx)
 		return 0;
 	if ((f->f_flags & 0x20) || ours()) // 0x20: to run it, which EXEC reports
 		return 0;
-	struct scratch *s = take();
+	struct scratch *s = take(OTHER);
 	if (!s)
 		return 0;
 	start(s, OPEN, (mode & 3) | (mode & 0x100000 ? 4 : 0));
@@ -448,7 +451,7 @@ SEC("fentry/security_path_unlink")
 int on_unlink(u64 *ctx)
 {
 	const struct path *dir = (void *)ctx[0];
-	struct scratch *s = ours() ? 0 : take();
+	struct scratch *s = ours() ? 0 : take(OTHER);
 	if (s) {
 		send_path(s, UNLINK, dir->mnt, (void *)ctx[1]);
 		give_back(s);
@@ -460,7 +463,7 @@ SEC("fentry/security_path_rename")
 int on_rename(u64 *ctx)
 {
 	const struct path *from = (void *)ctx[0], *to = (void *)ctx[2];
-	struct scratch *s = ours() ? 0 : take();
+	struct scratch *s = ours() ? 0 : take(OTHER);
 	if (s) {
 		send_path(s, RENAME_FROM, from->mnt, (void *)ctx[1]);
 		send_path(s, RENAME_TO, to->mnt, (void *)ctx[3]);
@@ -473,7 +476,7 @@ SEC("fentry/security_path_link")
 int on_link(u64 *ctx)
 {
 	const struct path *dir = (void *)ctx[1];
-	struct scratch *s = ours() ? 0 : take();
+	struct scratch *s = ours() ? 0 : take(OTHER);
 	if (s) {
 		send_path(s, LINK, dir->mnt, (void *)ctx[2]);
 		give_back(s);
@@ -485,7 +488,7 @@ SEC("fentry/security_path_symlink")
 int on_symlink(u64 *ctx)
 {
 	const struct path *dir = (void *)ctx[0];
-	struct scratch *s = ours() ? 0 : take();
+	struct scratch *s = ours() ? 0 : take(OTHER);
 	if (s) {
 		send_path(s, SYMLINK, dir->mnt, (void *)ctx[1]);
 		give_back(s);
@@ -499,7 +502,7 @@ INLINE int result(void *ctx)
 	u64 ret = 0;
 	if (ours() || func_ret(ctx, &ret))
 		return 0;
-	struct scratch *s = take();
+	struct scratch *s = take(OTHER);
 	if (s) {
 		start(s, RESULT, (s32)ret);
 		send(s, 0);
@@ -523,7 +526,7 @@ INLINE void accessed(u32 kind, s32 whose)
 {
 	if (whose <= 0 || whose == (s32)(get_pid_tgid() >> 32) || ours())
 		return;
-	struct scratch *s = take();
+	struct scratch *s = take(OTHER);
 	if (s) {
 		start(s, kind, whose);
 		send(s, 0);
@@ -632,7 +635,7 @@ INLINE void count(u64 out, u64 in)
 		map_update(&TRAFFIC_BY, &pid, &new, 1);
 		n = map_lookup(&TRAFFIC_BY, &pid);
 		if (!n) {
-			lost();
+			lost(NETWORK);
 			return;
 		}
 	}
@@ -643,7 +646,7 @@ INLINE void count(u64 out, u64 in)
 
 INLINE void connected(const struct rec *who, s32 proto, const struct conn *c)
 {
-	struct scratch *s = take();
+	struct scratch *s = take(NETWORK);
 	if (!s)
 		return;
 	if (who)

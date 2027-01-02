@@ -36,6 +36,9 @@ const TRUNCATED: u32 = 1;
 const HEADER: usize = 40;
 /// More half-finished records than this means their endings were lost.
 const MAX_WAITING: usize = 4096;
+/// A program whose sizes weren't seen for this many looks, one a second, has
+/// ended. Long enough for its last record to have been read.
+const GONE: u32 = 60;
 /// A program looking into others is reported again after this long (1 min).
 const LOOK_AGAIN: u64 = 60_000_000_000;
 /// Longest command line read back from /proc.
@@ -202,8 +205,9 @@ pub struct Joiner {
     /// By thread: a change that the kernel hasn't confirmed yet.
     waiting: HashMap<u32, Event>,
     /// By pid: when it started, and what it had sent and received when that
-    /// was last reported.
-    traffic: HashMap<i32, (u32, u64, u64)>,
+    /// was last reported. Last, the look it was seen in.
+    traffic: HashMap<i32, (u32, u64, u64, u32)>,
+    looks: u32,
     /// When a program last looked into another one, by pid and kind.
     looked: HashMap<(i32, u32), u64>,
     /// This computer's DNS servers. Every program that goes online asks them
@@ -225,6 +229,7 @@ impl Joiner {
             starting: HashMap::new(),
             waiting: HashMap::new(),
             traffic: HashMap::new(),
+            looks: 0,
             looked: HashMap::new(),
             resolvers: vec![],
             records: 0,
@@ -240,16 +245,21 @@ impl Joiner {
         self.resolvers = all;
     }
 
+    /// After each look at all programs' sizes: forget those whose ending was
+    /// lost. Never the others, or all they ever sent would count as new.
+    pub fn looked_at_traffic(&mut self) {
+        self.looks = self.looks.wrapping_add(1);
+        let now = self.looks;
+        self.traffic.retain(|_, t| now.wrapping_sub(t.3) <= GONE);
+    }
+
     /// What `pid` sent and received since this was last asked.
     pub fn traffic(&mut self, pid: i32, t: &Traffic) -> Option<Event> {
-        if self.traffic.len() > 8 * MAX_WAITING {
-            self.traffic.clear(); // their endings were lost
-        }
         let before = self
             .traffic
-            .insert(pid, (t.start, t.out, t.inn))
+            .insert(pid, (t.start, t.out, t.inn, self.looks))
             .filter(|b| b.0 == t.start);
-        let (_, out, inn) = before.unwrap_or_default();
+        let (_, out, inn, _) = before.unwrap_or_default();
         let (bytes_out, bytes_in) = (t.out.saturating_sub(out), t.inn.saturating_sub(inn));
         if bytes_out == 0 && bytes_in == 0 {
             return None;
@@ -505,6 +515,23 @@ fn beat(records: u64, unreadable: u64, lost: u64, secs: u64) -> Event {
         ("ok", format!("{records} records in the last {secs} s"))
     };
     crate::health_event(Source::Kernel, status, detail)
+}
+
+#[cfg(any(target_os = "linux", test))]
+/// The same for the network. `lost`: only records about it.
+fn net_beat(connections: u64, lost: u64, secs: u64) -> Event {
+    let (status, detail) = if lost > 0 {
+        (
+            "degraded",
+            format!("{lost} network records were lost in the last {secs} s: some connections or uploads may be missing"),
+        )
+    } else {
+        (
+            "ok",
+            format!("{connections} new connections in the last {secs} s"),
+        )
+    };
+    crate::health_event(Source::NetPoll, status, detail)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -811,8 +838,10 @@ mod live {
                 let mut held = Held::default();
                 let mut connections = 0u64;
                 let mut sizes = tokio::time::interval(Duration::from_secs(1));
+                // After a pause, don't look many times at once: see GONE.
+                sizes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut release = tokio::time::interval(Duration::from_millis(100));
-                let mut lost_before = 0;
+                let mut lost_before = [0; 2];
                 let mut since = Instant::now();
                 let mut tick = tokio::time::interval(Duration::from_secs(5));
                 tick.tick().await;
@@ -850,6 +879,7 @@ mod live {
                                     joiner.traffic(pid as i32, &t).and_then(|ev| held.put(ev));
                                 }
                             }
+                            joiner.looked_at_traffic();
                         }
                         _ = release.tick() => {
                             while let Some(ev) = held.take() {
@@ -863,28 +893,24 @@ mod live {
                                 continue;
                             }
                             first = false;
-                            let lost: u64 = l.lost.get(&0, 0)?.iter().sum();
+                            // In the order of the kernel side's OTHER, NETWORK.
+                            let mut lost = [0u64; 2];
+                            for (i, n) in lost.iter_mut().enumerate() {
+                                *n = l.lost.get(&(i as u32), 0)?.iter().sum();
+                            }
+                            let new = [lost[0] - lost_before[0], lost[1] - lost_before[1]];
+                            lost_before = lost;
                             let secs = since.elapsed().as_secs();
                             let net = match &l.no_net {
                                 Some(why) => crate::health_event(Source::NetPoll, "down", why.clone()),
-                                None if lost > lost_before => crate::health_event(
-                                    Source::NetPoll,
-                                    "degraded",
-                                    "records were lost: some connections may be missing",
-                                ),
-                                None => crate::health_event(
-                                    Source::NetPoll,
-                                    "ok",
-                                    format!("{connections} new connections in the last {secs} s"),
-                                ),
+                                None => net_beat(connections, new[1], secs),
                             };
                             connections = 0;
                             joiner.set_resolvers(resolvers());
                             if tx.send(net).await.is_err() {
                                 return Ok(());
                             }
-                            let ev = beat(joiner.records, joiner.unreadable, lost - lost_before, secs);
-                            lost_before = lost;
+                            let ev = beat(joiner.records, joiner.unreadable, new[0] + new[1], secs);
                             joiner.records = 0;
                             joiner.unreadable = 0;
                             // The clock may have been set since.
@@ -1060,6 +1086,38 @@ mod tests {
     }
 
     #[test]
+    fn old_traffic_is_never_new_again() {
+        let mut j = joiner();
+        let t = |out| Traffic {
+            ts: 0,
+            out,
+            inn: 0,
+            ppid: 9,
+            start: 1,
+            uid: 1000,
+        };
+        let sent = |ev: Option<Event>| match ev?.kind {
+            EventKind::NetBytes { bytes_out, .. } => Some(bytes_out),
+            _ => None,
+        };
+        // Many programs whose endings were lost, and two that go on.
+        for pid in 1000..1000 + 10 * MAX_WAITING as i32 {
+            j.traffic(pid, &t(5));
+        }
+        assert_eq!(sent(j.traffic(70, &t(1_000_000))), Some(1_000_000));
+        assert_eq!(sent(j.traffic(71, &t(1_000_000))), Some(1_000_000));
+        for _ in 0..GONE {
+            assert_eq!(sent(j.traffic(70, &t(1_000_000))), None);
+            j.looked_at_traffic();
+        }
+        // its last record may be read a while after it ended
+        assert_eq!(sent(j.traffic(71, &t(1_000_007))), Some(7));
+        j.looked_at_traffic();
+        assert_eq!(j.traffic.len(), 2, "the others are forgotten");
+        assert_eq!(sent(j.traffic(70, &t(1_000_010))), Some(10));
+    }
+
+    #[test]
     fn looking_into_other_programs() {
         let mut j = joiner();
         for (kind, name) in [(MEMORY, "memory"), (ENVIRON, "environment")] {
@@ -1117,6 +1175,11 @@ mod tests {
         assert!(
             matches!(beat(10, 0, 3, 30).kind, EventKind::SensorHealth { status, .. } if status == "degraded")
         );
+        for (lost, want) in [(0, "ok"), (2, "degraded")] {
+            let ev = net_beat(4, lost, 30);
+            assert_eq!(ev.source, Source::NetPoll);
+            assert!(matches!(ev.kind, EventKind::SensorHealth { status, .. } if status == want));
+        }
         assert!(
             matches!(beat(10, 0, 0, 30).kind, EventKind::SensorHealth { status, .. } if status == "ok")
         );

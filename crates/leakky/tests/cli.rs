@@ -168,7 +168,12 @@ fn rules_check_reports_a_broken_rule() {
 fn doctor_runs_without_root() {
     let out = leakky(&["doctor"]);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("eslogger present"), "{text}");
+    if cfg!(target_os = "macos") {
+        assert!(text.contains("eslogger present"), "{text}");
+    } else {
+        assert!(text.contains("kernel type information"), "{text}");
+        assert!(text.contains("uploads aren't"), "{text}");
+    }
     assert!(text.contains("rules"), "{text}");
 }
 

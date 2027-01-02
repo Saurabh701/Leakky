@@ -38,6 +38,8 @@ fn schema_version() -> u32 {
 pub enum Source {
     /// eslogger subprocess (v1)
     Es,
+    /// eBPF programs in the Linux kernel
+    Kernel,
     /// nettop/lsof polling (v1)
     NetPoll,
     /// FSEvents + snapshot diffs (v1)

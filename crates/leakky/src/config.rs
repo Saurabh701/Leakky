@@ -8,10 +8,23 @@ use lk_engine::attribution::{ActorResolver, ActorsConfig};
 use lk_engine::rules::RuleSet;
 use std::path::{Path, PathBuf};
 
-pub const INSTALLED_RULES_DIR: &str = "/Library/Application Support/Leakky/rules";
+pub use lk_sensors::platform::RULES_DIR as INSTALLED_RULES_DIR;
 
 /// Without the rules' tests: see build.rs.
-const EMBEDDED_DEFAULT: &str = include_str!(concat!(env!("OUT_DIR"), "/default.yaml"));
+const EMBEDDED: [(&str, &str); 3] = [
+    (
+        "default.yaml",
+        include_str!(concat!(env!("OUT_DIR"), "/default.yaml")),
+    ),
+    (
+        "linux.yaml",
+        include_str!(concat!(env!("OUT_DIR"), "/linux.yaml")),
+    ),
+    (
+        "macos.yaml",
+        include_str!(concat!(env!("OUT_DIR"), "/macos.yaml")),
+    ),
+];
 const EMBEDDED_ACTORS: &str = include_str!("../../../rules/actors.yaml");
 
 pub struct Loaded {
@@ -81,10 +94,9 @@ pub fn load(explicit: Option<&Path>) -> Result<Loaded> {
             })
         }
         None => Ok(Loaded {
-            rules: RuleSet::from_sources(&[(
-                "<embedded>/default.yaml".into(),
-                EMBEDDED_DEFAULT.into(),
-            )])?,
+            rules: RuleSet::from_sources(
+                &EMBEDDED.map(|(name, text)| (format!("<embedded>/{name}"), text.to_owned())),
+            )?,
             actors: ActorsConfig::from_yaml(EMBEDDED_ACTORS)?,
             origin: "embedded defaults".into(),
             dir: None,
@@ -98,9 +110,15 @@ mod tests {
 
     #[test]
     fn embedded_rules_are_the_same_rules_without_their_tests() {
-        let full = include_str!("../../../rules/default.yaml");
-        let load = |t: &str| RuleSet::from_sources(&[("t".into(), t.into())]).unwrap();
-        let (full, shipped) = (load(full), load(EMBEDDED_DEFAULT));
+        let full = [
+            include_str!("../../../rules/default.yaml"),
+            include_str!("../../../rules/linux.yaml"),
+            include_str!("../../../rules/macos.yaml"),
+        ];
+        let load = |t: [&str; 3]| {
+            RuleSet::from_sources(&t.map(|t| (String::from("t"), t.to_owned()))).unwrap()
+        };
+        let (full, shipped) = (load(full), load(EMBEDDED.map(|(_, t)| t)));
         assert_eq!(full.len(), shipped.len());
         for (a, b) in full.rules().iter().zip(shipped.rules()) {
             assert!(b.def.tests.is_empty());
@@ -108,6 +126,6 @@ mod tests {
             a.tests.clear();
             assert_eq!(format!("{a:?}"), format!("{:?}", b.def));
         }
-        assert!(!EMBEDDED_DEFAULT.contains("event:"));
+        assert!(EMBEDDED.iter().all(|(_, t)| !t.contains("event:")));
     }
 }

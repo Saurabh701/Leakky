@@ -522,6 +522,28 @@ Network Extension entitlement, notarization.
 
 ---
 
+## 11b. Linux
+
+Being built; not in a release yet. The engine, store, dashboard and rules are
+the same. What differs is in `lk-sensors`:
+
+- `platform/` has the paths, accounts and system calls that differ.
+- The `kernel` sensor (`src/kernel.rs`) replaces `es`. A small eBPF program
+  (`bpf/leakky.bpf.c`) reports programs starting and ending, and files opened,
+  created, renamed and deleted. It only watches. Reads under `/usr`, `/proc`,
+  `/sys` and `/snap` are left out in the kernel. A delete, rename or link counts
+  only once the kernel says it worked. Records that don't fit in the 8 MB
+  buffer are counted, and health then shows the sensor as degraded.
+- Needs kernel 5.17+ with BTF, and root.
+- Rules: `default.yaml` is shared, `macos.yaml` and `linux.yaml` have the rest.
+  All are always loaded, so recordings replay the same on either system.
+
+Not there yet: network, start-up item snapshots, desktop notifications,
+hiding names in `export`, an installer. Programs in containers are seen, but by
+the paths inside their container.
+
+---
+
 ## 12. Milestones
 
 | M | Deliverable | Exit criteria |

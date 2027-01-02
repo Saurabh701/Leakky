@@ -31,6 +31,8 @@ serde_json = "1"
 serde-saphyr = { version = "=2.1.1", default-features = false, features = ["deserialize"] }
 regex = "1"
 libc = "0.2"
+# Loads the Linux sensor's kernel part (pure Rust, no libbpf).
+aya = "0.13"
 toml = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 rusqlite = { version = "0.43", features = ["bundled"] }

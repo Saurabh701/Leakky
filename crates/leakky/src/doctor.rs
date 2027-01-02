@@ -70,12 +70,23 @@ fn sip() -> Check {
     ok("SIP status", detail)
 }
 
+/// Said here too, so that a clean report isn't taken for full cover.
+fn not_on_linux_yet() -> Check {
+    Check::new(
+        "network, start-up items",
+        CheckStatus::Skip,
+        Some("not built for Linux yet: programs and files are watched, uploads aren't"),
+    )
+}
+
 fn disk_space() -> Check {
-    let dir = if std::path::Path::new("/Library/Application Support").exists() {
-        "/Library/Application Support"
-    } else {
-        "/"
-    };
+    // Where the data directory is, or will be.
+    let dir = std::path::Path::new(lk_store::DEFAULT_DB_PATH)
+        .ancestors()
+        .skip(2)
+        .find(|d| d.exists())
+        .and_then(|d| d.to_str())
+        .unwrap_or("/");
     let avail_kb = cmd("/bin/df", &["-Pk", dir]).and_then(|o| {
         o.lines().nth(1).and_then(|l| {
             l.split_whitespace()
@@ -169,7 +180,11 @@ fn installed_binary() -> Check {
         return Check::new(
             "installed program",
             CheckStatus::Skip,
-            Some("not installed yet: ./start.sh or ./install.sh installs it"),
+            Some(if cfg!(target_os = "macos") {
+                "not installed yet: ./start.sh or ./install.sh installs it"
+            } else {
+                "not installed yet"
+            }),
         );
     }
     match lk_sensors::secure::check_trusted(p) {
@@ -190,7 +205,7 @@ fn dashboard_user() -> Check {
         None => Check::new(
             "dashboard account",
             CheckStatus::Skip,
-            Some("not created yet: ./start.sh or ./install.sh creates it"),
+            Some(&format!("not created yet: {}", crate::dashboard::ADD_USER)),
         ),
     }
 }
@@ -210,30 +225,37 @@ fn launchd() -> Check {
 
 /// Prints the report; returns true if nothing failed.
 pub fn run(cfg: Result<Loaded>) -> Result<bool> {
-    let mut sections: Vec<(&str, Vec<Check>)> =
-        vec![("system", vec![macos_version(), sip(), disk_space()])];
-    let sensors: Vec<Box<dyn Sensor>> = vec![
-        Box::new(EsloggerSensor::default()),
-        Box::new(NetPollSensor::default()),
-        Box::new(PersistenceSensor::default()),
-        Box::new(InventorySensor::default()),
-        Box::new(lk_sensors::names::NamesSensor),
-    ];
-    sections.push(("sensors", sensors.iter().flat_map(|s| s.check()).collect()));
+    let mac = cfg!(target_os = "macos");
+    let mut sections: Vec<(&str, Vec<Check>)> = vec![];
+    if mac {
+        sections.push(("system", vec![macos_version(), sip(), disk_space()]));
+        let sensors: Vec<Box<dyn Sensor>> = vec![
+            Box::new(EsloggerSensor::default()),
+            Box::new(NetPollSensor::default()),
+            Box::new(PersistenceSensor::default()),
+            Box::new(InventorySensor::default()),
+            Box::new(lk_sensors::names::NamesSensor),
+        ];
+        sections.push(("sensors", sensors.iter().flat_map(|s| s.check()).collect()));
+    } else {
+        sections.push(("system", vec![disk_space()]));
+        let mut checks = vec![];
+        #[cfg(target_os = "linux")]
+        checks.extend(lk_sensors::kernel::KernelSensor.check());
+        checks.extend(InventorySensor::default().check());
+        checks.push(not_on_linux_yet());
+        sections.push(("sensors", checks));
+    }
     let rule_check = match &cfg {
         Ok(c) => rules(c),
         Err(e) => Check::new("rules", CheckStatus::Fail, Some(&format!("{e:#}"))),
     };
-    sections.push((
-        "config",
-        vec![
-            rule_check,
-            data_dir(),
-            installed_binary(),
-            dashboard_user(),
-            launchd(),
-        ],
-    ));
+    let mut config = vec![rule_check];
+    config.extend([data_dir(), installed_binary(), dashboard_user()]);
+    if mac {
+        config.push(launchd());
+    }
+    sections.push(("config", config));
 
     println!("Leakky doctor (v{})\n", env!("CARGO_PKG_VERSION"));
     let mut counts = [0usize; 4];

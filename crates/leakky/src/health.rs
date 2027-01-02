@@ -37,6 +37,7 @@ pub struct Health {
 fn label(src: Source) -> &'static str {
     match src {
         Source::Es => "es",
+        Source::Kernel => "kernel",
         Source::NetPoll => "net",
         Source::Persist => "persist",
         Source::Inventory => "inventory",
@@ -60,12 +61,17 @@ impl Health {
             ended: None,
         };
         let hb = lk_sensors::HEARTBEAT.as_secs() as i64;
-        Self {
+        let files = if cfg!(target_os = "linux") {
+            "kernel"
+        } else {
+            "es"
+        };
+        let mut me = Self {
             started: now,
             conditions: vec![],
             sensors: vec![
                 s(
-                    "es",
+                    files,
                     "Which files programs open and which programs they start",
                     hb,
                 ),
@@ -86,7 +92,23 @@ impl Health {
                 ),
                 s("names", "Website names for network connections", hb),
             ],
+        };
+        // Say what isn't watched, rather than look as if all is well.
+        if cfg!(target_os = "linux") {
+            me.sensors
+                .retain(|s| matches!(s.name, "kernel" | "inventory"));
+            for (name, covers) in [
+                (
+                    "net",
+                    "Which programs connect to the internet, and how much they send",
+                ),
+                ("persist", "Changes made while Leakky wasn't running"),
+            ] {
+                let why = "not built for Linux yet".to_owned();
+                me.condition(name, covers, Some(("missing", why)), now);
+            }
         }
+        me
     }
 
     fn get(&mut self, name: &str) -> Option<&mut SensorState> {
@@ -227,28 +249,35 @@ mod tests {
     #[test]
     fn silence_and_crashes_are_problems() {
         let mut h = Health::new(0);
+        let (files, src) = if cfg!(target_os = "linux") {
+            ("kernel", Source::Kernel)
+        } else {
+            ("es", Source::Es)
+        };
+        // On Linux some sensors don't exist yet, which is said from the start.
+        let missing: Vec<_> = h.conditions.drain(..).map(|c| c.0).collect();
+        assert_eq!(missing.contains(&"net"), cfg!(target_os = "linux"));
         assert!(h.problems(10_000).is_empty(), "grace period");
-        // es reports, the others never do
-        assert!(!h.report(Source::Es, "ok", Some("1000 records"), 10_000));
+        // one reports, the others never do
+        assert!(!h.report(src, "ok", Some("1000 records"), 10_000));
         let p = h.problems(125_000);
         let names: Vec<_> = p.iter().map(|x| x.0).collect();
-        assert!(
-            names.contains(&"net") && names.contains(&"persist"),
-            "{names:?}"
-        );
-        assert!(!names.contains(&"es"), "es reported recently");
-        // es goes quiet
+        assert!(!names.contains(&"inventory"), "it reports every 5 min");
+        assert!(h.problems(1_000_000).iter().any(|x| x.0 == "inventory"));
+        assert!(names.contains(&"net") != missing.contains(&"net"));
+        assert!(!names.contains(&files), "it reported recently");
+        // it goes quiet
         let p = h.problems(10_000 + 3 * 30_000 + 30_001);
-        assert!(p.iter().any(|x| x.0 == "es" && x.1 == "silent"), "{p:?}");
+        assert!(p.iter().any(|x| x.0 == files && x.1 == "silent"), "{p:?}");
         // self-reported degraded, then recovery
-        assert!(h.report(Source::Es, "degraded", Some("format changed"), 200_000));
+        assert!(h.report(src, "degraded", Some("format changed"), 200_000));
         assert!(h
             .problems(200_001)
             .iter()
-            .any(|x| x.0 == "es" && x.1 == "degraded"));
-        assert!(h.report(Source::Es, "ok", None, 210_000));
+            .any(|x| x.0 == files && x.1 == "degraded"));
+        assert!(h.report(src, "ok", None, 210_000));
         // task death wins
-        h.task_ended("es", "eslogger can't start".into(), 220_000);
+        h.task_ended(files, "eslogger can't start".into(), 220_000);
         let j = h.to_json(220_001);
         let es = &j.as_array().unwrap()[0];
         assert_eq!(

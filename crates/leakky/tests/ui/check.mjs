@@ -12,7 +12,7 @@ import path from "node:path";
 
 const root = path.resolve(import.meta.dirname, "../../../..");
 const bin = path.join(root, "target/debug/leakky");
-const chrome = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const chrome = process.env.CHROME || (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "/usr/bin/google-chrome");
 const at = process.argv.indexOf("--shots");
 const shots = at > 0 ? path.resolve(process.argv[at + 1]) : null;
 for (const f of [bin, chrome]) if (!fs.existsSync(f)) { console.error(`missing: ${f}`); process.exit(2); }
@@ -27,7 +27,14 @@ async function finish(code) {
   const gone = Promise.all(kids.filter(running).map((k) => new Promise((r) => { k.on("exit", r); k.kill(); })));
   await Promise.race([gone, sleep(5000)]);
   for (const k of kids.filter(running)) k.kill("SIGKILL");
-  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  // On Linux, Chrome's helpers can still be writing for a moment after it has
+  // quit. A folder left behind must never change the result.
+  for (let i = 0; i < 20; i++) {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); break; } catch (e) {
+      if (i === 19) console.error(`couldn't delete ${tmp}: ${e.message}`);
+      await sleep(200);
+    }
+  }
   process.exit(code);
 }
 process.on("SIGINT", () => finish(130));

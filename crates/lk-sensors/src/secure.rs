@@ -85,22 +85,13 @@ pub fn create_only(path: &Path, mode: u32) -> io::Result<File> {
 
 /// Names of `path`'s extended attributes; none if they can't be read.
 /// Doesn't follow a link.
-#[allow(unsafe_code)]
 pub fn xattr_names(path: &Path) -> Vec<String> {
     use std::os::unix::ffi::OsStrExt;
     let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return vec![];
     };
     let mut buf = vec![0u8; 16 * 1024];
-    // SAFETY: `p` is NUL-terminated, and `buf` is as long as we say.
-    let n = unsafe {
-        libc::listxattr(
-            p.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            libc::XATTR_NOFOLLOW,
-        )
-    };
+    let n = crate::platform::list_xattrs(&p, &mut buf);
     buf.truncate(usize::try_from(n).unwrap_or(0));
     buf.split(|b| *b == 0)
         .filter(|s| !s.is_empty())
@@ -230,7 +221,7 @@ mod tests {
         );
         std::fs::remove_dir_all(d).ok();
         // world-writable even though root-owned
-        let err = check_trusted(Path::new("/private/tmp")).unwrap_err();
+        let err = check_trusted(Path::new("/tmp")).unwrap_err();
         assert!(err.contains("modified"), "{err}");
     }
 

@@ -245,7 +245,7 @@ async fn lsof_loop(
                 return Ok(());
             }
         }
-        let out = match Command::new("/usr/sbin/lsof")
+        let out = match Command::new(crate::platform::LSOF)
             .args(["-nP", "-iTCP", "-sTCP:ESTABLISHED", "-iUDP", "-FpfnPT"])
             .output()
             .await
@@ -379,7 +379,7 @@ impl Sensor for NetPollSensor {
         vec![
             Check::cond(
                 "lsof present",
-                std::path::Path::new("/usr/sbin/lsof").exists(),
+                std::path::Path::new(crate::platform::LSOF).exists(),
                 CheckStatus::Fail,
                 "lsof missing",
             ),
@@ -458,6 +458,7 @@ mod tests {
     use super::*;
 
     /// nettop once used a whole core when run as a background service.
+    #[cfg(target_os = "macos")] // runs the real nettop
     #[tokio::test]
     async fn nettop_does_not_spin() {
         let child = nettop_command(Duration::from_secs(2)).spawn().unwrap();
@@ -480,6 +481,7 @@ mod tests {
     }
 
     /// Into a plain pipe, nettop's reports came up to half a minute late.
+    #[cfg(target_os = "macos")] // runs the real nettop
     #[tokio::test]
     async fn nettop_reports_on_time_and_stops_with_us() {
         let mut child = nettop_command(Duration::from_secs(1)).spawn().unwrap();

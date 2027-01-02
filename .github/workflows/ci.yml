@@ -57,6 +57,34 @@ jobs:
       - name: Installer builds
         run: macos/build-pkg.sh
 
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: Tools the tests use
+        run: sudo apt-get update && sudo apt-get install -y lsof clang
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: The real monitor, on this machine
+        run: cargo build --locked -p leakky && sudo linux/test-sensor.sh target/debug/leakky
+      - name: Rules and their tests
+        run: cargo run --locked -q -p leakky -- rules check
+      - name: Replay the bundled scenarios
+        run: cargo run --locked -q -p leakky -- replay fixtures/sample.ndjson
+      - name: Dashboard in Chrome
+        run: node crates/leakky/tests/ui/check.mjs
+
   audit:
     # Only reads Cargo.lock, so it needn't wait for a Mac.
     runs-on: ubuntu-latest

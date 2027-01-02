@@ -32,6 +32,12 @@ use tokio::sync::{mpsc, oneshot};
 
 /// The account the dashboard runs as (created by install.sh).
 pub const DASH_USER: &str = "_leakky";
+/// How to create that account.
+pub const ADD_USER: &str = if cfg!(target_os = "macos") {
+    "./install.sh --files (./start.sh does this)"
+} else {
+    "`sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin _leakky`"
+};
 
 /// Longest line accepted on the channel. A compromised dashboard must not be
 /// able to make the root daemon buffer unbounded input.

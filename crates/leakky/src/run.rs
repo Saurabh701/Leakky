@@ -10,10 +10,12 @@ use lk_engine::attribution::ActorResolver;
 use lk_engine::score::{notify_policy, NotifyPolicy};
 use lk_engine::{Engine, EngineConfig};
 use lk_schema::{EventKind, ProcessRef};
+#[cfg(not(target_os = "linux"))]
 use lk_sensors::{
-    eslogger::EsloggerSensor, inventory::InventorySensor, names::NamesSensor,
-    netpoll::NetPollSensor, now_ms, persistence::PersistenceSensor, Sensor,
+    eslogger::EsloggerSensor, names::NamesSensor, netpoll::NetPollSensor,
+    persistence::PersistenceSensor,
 };
+use lk_sensors::{inventory::InventorySensor, now_ms, Sensor};
 use lk_store::redact::redact_str;
 use lk_store::{Retention, Store};
 use std::collections::HashMap;
@@ -41,6 +43,10 @@ pub struct Options<'a> {
 
 /// Existing processes, so events from already-running apps attribute.
 fn ps_snapshot() -> Vec<ProcessRef> {
+    if cfg!(target_os = "linux") {
+        // `ps` cuts names short there.
+        return lk_sensors::kernel::processes(Path::new("/proc"));
+    }
     let run = |fmt: &str| {
         Command::new("/bin/ps")
             .args(["-axww", "-o", fmt])
@@ -220,11 +226,11 @@ fn trim(store: &mut Store, db: &Path, why: &str) {
 }
 
 /// Events from other people's processes are ignored unless `--all-users`:
-/// system and root processes (uid < 501) are always watched, as they can
-/// touch the user's files; human users only if they're at the screen.
+/// system and root processes (below the first person's uid) are always
+/// watched, as they can touch the user's files; human users only if they're at the screen.
 fn watched_process(uid: Option<u32>, console: Option<u32>) -> bool {
     match uid {
-        Some(u) if u >= 501 => Some(u) == console,
+        Some(u) if u >= lk_sensors::platform::FIRST_PERSON_UID => Some(u) == console,
         _ => true,
     }
 }
@@ -298,6 +304,16 @@ impl BundleIds {
 }
 
 pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
+    if cfg!(target_os = "linux") {
+        if !lk_sensors::is_root() {
+            bail!("`leakky run` needs root to see what programs do. Try `sudo leakky run`; `leakky doctor` shows what's missing.");
+        }
+        if o.include_write || o.include_task_read || o.sample_raw {
+            bail!(
+                "--include-write, --include-task-read and --sample-raw only work on macOS so far"
+            );
+        }
+    }
     if !lk_sensors::is_root() {
         bail!("`leakky run` needs root and Full Disk Access (for eslogger). Try `sudo leakky run`; `leakky doctor` shows what's missing.");
     }
@@ -330,7 +346,10 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
     let _instance_lock = lock_instance(&data_dir.join("leakky.lock"))?;
     let explain = crate::ui::explanations(&cfg.rules);
     let titles = explain.clone(); // plain alert titles for notifications
-    let mut notifier = crate::notify::Notifier::new(o.notify);
+    let mut notifier = crate::notify::Notifier::new(
+        // Desktop notifications are macOS only so far.
+        o.notify.filter(|_| cfg!(target_os = "macos")),
+    );
     let store = Store::open(o.db).with_context(|| format!("opening {}", o.db.display()))?;
     let mut resolver = cfg.resolver()?;
     let mut bundles = BundleIds::default();
@@ -385,26 +404,32 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
     let mut supervisor = None;
     let mut why_off = "the dashboard is turned off (started with --no-ui)".to_owned();
     if let Some(port) = o.ui_port {
-        match (crate::dashboard::dash_ids(), crate::ui::ensure_token(&crate::ui::token_path(o.db))) {
+        match (
+            crate::dashboard::dash_ids(),
+            crate::ui::ensure_token(&crate::ui::token_path(o.db)),
+        ) {
             (Some(ids), Ok(token)) => match crate::dashboard::share_db(data_dir, o.db, ids.1) {
                 Ok(()) => {
-                    supervisor = Some(crate::dashboard::Supervisor::start(crate::dashboard::ChildConfig {
-                        db: o.db.to_owned(),
-                        token,
-                        port,
-                        started_at: now_ms(),
-                        explain,
-                        live: live.clone(),
-                        open_browser: o.open_browser,
-                        ids,
-                    }));
+                    supervisor = Some(crate::dashboard::Supervisor::start(
+                        crate::dashboard::ChildConfig {
+                            db: o.db.to_owned(),
+                            token,
+                            port,
+                            started_at: now_ms(),
+                            explain,
+                            live: live.clone(),
+                            open_browser: o.open_browser,
+                            ids,
+                        },
+                    ));
                 }
                 Err(e) => why_off = format!("can't let the dashboard read the database: {e:#}"),
             },
             (None, _) => {
                 why_off = format!(
-                    "the `{}` account the dashboard runs as doesn't exist: run ./install.sh --files (./start.sh does this)",
-                    crate::dashboard::DASH_USER
+                    "the `{}` account the dashboard runs as doesn't exist: run {}",
+                    crate::dashboard::DASH_USER,
+                    crate::dashboard::ADD_USER
                 )
             }
             (_, Err(e)) => why_off = format!("dashboard key: {e:#}"),
@@ -420,6 +445,16 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
         tracing::warn!(error = %format!("{e:#}"), "`leakky ui` won't be able to sign in");
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel(10_000);
+    #[cfg(target_os = "linux")]
+    let sensors: Vec<Box<dyn Sensor>> = vec![
+        Box::new(lk_sensors::kernel::KernelSensor),
+        Box::new(InventorySensor {
+            state_path: Some(state_dir.join("inventory-snapshot.json")),
+            all_users: o.all_users,
+            ..Default::default()
+        }),
+    ];
+    #[cfg(not(target_os = "linux"))]
     let sensors: Vec<Box<dyn Sensor>> = vec![
         Box::new(EsloggerSensor {
             include_write: o.include_write,
@@ -814,12 +849,13 @@ mod tests {
     #[test]
     fn only_the_screen_user_and_system_processes() {
         use super::watched_process;
-        assert!(watched_process(Some(0), Some(501)), "root");
-        assert!(watched_process(Some(88), Some(501)), "system daemon");
-        assert!(watched_process(None, Some(501)), "unknown (sensor events)");
-        assert!(watched_process(Some(501), Some(501)));
-        assert!(!watched_process(Some(502), Some(501)), "another person");
-        assert!(!watched_process(Some(501), None), "nobody at the screen");
+        const ANA: u32 = lk_sensors::platform::FIRST_PERSON_UID;
+        assert!(watched_process(Some(0), Some(ANA)), "root");
+        assert!(watched_process(Some(88), Some(ANA)), "system daemon");
+        assert!(watched_process(None, Some(ANA)), "unknown (sensor events)");
+        assert!(watched_process(Some(ANA), Some(ANA)));
+        assert!(!watched_process(Some(ANA + 1), Some(ANA)), "another person");
+        assert!(!watched_process(Some(ANA), None), "nobody at the screen");
     }
 
     #[tokio::test]

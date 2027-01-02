@@ -405,6 +405,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")] // read with the real plutil
     fn scan_reads_real_launch_agent() {
         let dir = std::env::temp_dir().join(format!("lg-persist-{}", std::process::id()));
         let la = dir.join("Library/LaunchAgents");

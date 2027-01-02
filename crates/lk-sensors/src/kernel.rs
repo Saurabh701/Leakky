@@ -411,7 +411,11 @@ impl Joiner {
                 // One that goes through all programs is one event, not
                 // hundreds.
                 if self.looked.len() > MAX_WAITING {
-                    self.looked.clear();
+                    // The newer half stays: those are still held back.
+                    let mut times: Vec<u64> = self.looked.values().copied().collect();
+                    let (_, middle, _) = times.select_nth_unstable(MAX_WAITING / 2);
+                    let middle = *middle;
+                    self.looked.retain(|_, t| *t > middle);
                 }
                 let last = self.looked.get(&(h.pid, h.kind));
                 if last.is_some_and(|t| h.ts.saturating_sub(*t) < LOOK_AGAIN) {
@@ -496,7 +500,8 @@ impl Joiner {
 }
 
 #[cfg(any(target_os = "linux", test))]
-/// What to report every so often: `lost` records didn't fit in the buffer.
+/// What to report every so often: `lost` records didn't fit in the buffer,
+/// not counting those about the network.
 fn beat(records: u64, unreadable: u64, lost: u64, secs: u64) -> Event {
     let (status, detail) = if lost > 0 {
         (
@@ -910,7 +915,7 @@ mod live {
                             if tx.send(net).await.is_err() {
                                 return Ok(());
                             }
-                            let ev = beat(joiner.records, joiner.unreadable, new[0] + new[1], secs);
+                            let ev = beat(joiner.records, joiner.unreadable, new[0], secs);
                             joiner.records = 0;
                             joiner.unreadable = 0;
                             // The clock may have been set since.
@@ -1132,6 +1137,18 @@ mod tests {
         }
         j.add(&rec(EXIT, 70, 0, 0, b""));
         assert_eq!(j.add(&rec(MEMORY, 70, 42, 0, b"")).len(), 1, "a new one");
+        // Many at once: the oldest are forgotten, not the latest.
+        let mut j = joiner();
+        let look = |j: &mut Joiner, pid: i32| {
+            let mut r = rec(MEMORY, pid, 42, 0, b"");
+            r[..8].copy_from_slice(&(pid as u64).to_ne_bytes());
+            j.add(&r).len()
+        };
+        for pid in 100..100 + 3 * MAX_WAITING as i32 {
+            assert_eq!(look(&mut j, pid), 1);
+            assert_eq!(look(&mut j, pid - 99.min(pid - 100)), 0, "{pid}");
+        }
+        assert!(j.looked.len() <= MAX_WAITING + 1);
     }
 
     #[test]

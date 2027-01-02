@@ -73,9 +73,9 @@ fn sip() -> Check {
 /// Said here too, so that a clean report isn't taken for full cover.
 fn not_on_linux_yet() -> Check {
     Check::new(
-        "network, start-up items",
+        "start-up items",
         CheckStatus::Skip,
-        Some("not built for Linux yet: programs and files are watched, uploads aren't"),
+        Some("not built for Linux yet: changes made while Leakky isn't running go unnoticed"),
     )
 }
 

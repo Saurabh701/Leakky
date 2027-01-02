@@ -144,7 +144,8 @@ pub enum EventKind {
         item: PersistenceItem,
     },
 
-    /// get_task / get_task_read / remote_thread_create on another process
+    /// get_task / get_task_read / remote_thread_create (macOS), or memory /
+    /// environment (Linux), of another process
     ProcessAccess {
         target_pid: i32,
         access: String,

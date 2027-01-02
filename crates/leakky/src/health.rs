@@ -95,18 +95,13 @@ impl Health {
         };
         // Say what isn't watched, rather than look as if all is well.
         if cfg!(target_os = "linux") {
-            me.sensors
-                .retain(|s| matches!(s.name, "kernel" | "inventory"));
-            for (name, covers) in [
-                (
-                    "net",
-                    "Which programs connect to the internet, and how much they send",
-                ),
-                ("persist", "Changes made while Leakky wasn't running"),
-            ] {
-                let why = "not built for Linux yet".to_owned();
-                me.condition(name, covers, Some(("missing", why)), now);
-            }
+            me.sensors.retain(|s| s.name != "persist");
+            me.condition(
+                "persist",
+                "Changes made while Leakky wasn't running",
+                Some(("missing", "not built for Linux yet".to_owned())),
+                now,
+            );
         }
         me
     }
@@ -254,9 +249,9 @@ mod tests {
         } else {
             ("es", Source::Es)
         };
-        // On Linux some sensors don't exist yet, which is said from the start.
+        // On Linux one sensor doesn't exist yet, which is said from the start.
         let missing: Vec<_> = h.conditions.drain(..).map(|c| c.0).collect();
-        assert_eq!(missing.contains(&"net"), cfg!(target_os = "linux"));
+        assert_eq!(missing.contains(&"persist"), cfg!(target_os = "linux"));
         assert!(h.problems(10_000).is_empty(), "grace period");
         // one reports, the others never do
         assert!(!h.report(src, "ok", Some("1000 records"), 10_000));
@@ -264,7 +259,8 @@ mod tests {
         let names: Vec<_> = p.iter().map(|x| x.0).collect();
         assert!(!names.contains(&"inventory"), "it reports every 5 min");
         assert!(h.problems(1_000_000).iter().any(|x| x.0 == "inventory"));
-        assert!(names.contains(&"net") != missing.contains(&"net"));
+        assert!(names.contains(&"net") && names.contains(&"names"));
+        assert!(names.contains(&"persist") != missing.contains(&"persist"));
         assert!(!names.contains(&files), "it reported recently");
         // it goes quiet
         let p = h.problems(10_000 + 3 * 30_000 + 30_001);

@@ -11,6 +11,7 @@ pub mod inventory;
 pub mod kernel;
 pub mod names;
 pub mod netpoll;
+pub mod packets;
 pub mod persistence;
 pub mod platform;
 pub mod secure;

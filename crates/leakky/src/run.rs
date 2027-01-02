@@ -448,6 +448,7 @@ pub async fn run(cfg: Loaded, o: Options<'_>) -> Result<()> {
     #[cfg(target_os = "linux")]
     let sensors: Vec<Box<dyn Sensor>> = vec![
         Box::new(lk_sensors::kernel::KernelSensor),
+        Box::new(lk_sensors::packets::NamesSensor),
         Box::new(InventorySensor {
             state_path: Some(state_dir.join("inventory-snapshot.json")),
             all_users: o.all_users,

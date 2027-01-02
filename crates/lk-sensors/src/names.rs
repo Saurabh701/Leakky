@@ -44,7 +44,7 @@ fn host_ok(h: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
 }
 
-fn clean_host(h: &str) -> Option<String> {
+pub(crate) fn clean_host(h: &str) -> Option<String> {
     let h = h.trim_end_matches('.').to_ascii_lowercase();
     host_ok(&h).then_some(h)
 }
@@ -145,7 +145,7 @@ pub fn parse_sni(pkt: &[u8]) -> Option<String> {
     None
 }
 
-fn seen(ip: String, host: String, via: &str) -> Event {
+pub(crate) fn seen(ip: String, host: String, via: &str) -> Event {
     Event {
         v: lk_schema::SCHEMA_VERSION,
         ts: now_ms(),
@@ -299,7 +299,7 @@ impl Sensor for NamesSensor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -343,7 +343,7 @@ mod tests {
     }
 
     /// A real-shaped ClientHello for `example.com`, behind IPv4 + TCP headers.
-    fn client_hello(name: &str) -> Vec<u8> {
+    pub(crate) fn client_hello(name: &str) -> Vec<u8> {
         let mut sni = vec![0x00, 0x00]; // ext type server_name
         let list_len = (name.len() + 3) as u16;
         let ext_len = list_len + 2;
